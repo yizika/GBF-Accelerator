@@ -188,6 +188,7 @@ import { ClearCacheModal, resolveDefaultNamespaces } from './ClearCacheModal'
 import { AuditModal } from './AuditModal'
 import { BoostModal } from './BoostModal'
 import { LatencyTestModal, summarizeWarmLatency } from './LatencyTestModal'
+import { MigrateStandardModal } from './MigrateStandardModal'
 
 const sampleSnapshot = (id: string) => ({
   snapshot_id: id,
@@ -1059,5 +1060,51 @@ describe('ClearCacheModal concurrency and state regressions', () => {
     await cancelBoostBtn.props.onClick()
     await flushMicrotasks()
     expect(cancelBodies).toEqual([{ task_id: 'audit-42' }, { task_id: 'boost-77' }])
+  })
+
+  it('handles MigrateStandardModal conflict view and mode transitions', async () => {
+    let modeCalled: string | undefined
+    const onMigrateMock = vi.fn().mockImplementation(async (mode?: string) => {
+      modeCalled = mode
+      if (!mode || mode === 'migrate') {
+        const err: any = new Error('Target not empty')
+        err.code = 'CACHE_MIGRATION_TARGET_NOT_EMPTY'
+        throw err
+      }
+      return { ok: true }
+    })
+    const onCloseMock = vi.fn()
+
+    mountComponent(() =>
+      MigrateStandardModal({
+        isOpen: true,
+        onClose: onCloseMock,
+        currentDir: '/Users/test/Downloads/cache',
+        targetDir: '/Users/test/Library/Application Support/GBF-Accelerator/cache',
+        onMigrate: onMigrateMock,
+      })
+    )
+    await flushMicrotasks()
+
+    const clickBtn = async (label: string) => {
+      const btn = findElements(lastTree, (el) => el.type === 'button' && el.text.includes(label))[0]
+      expect(btn).toBeDefined()
+      await btn.props.onClick()
+      await flushMicrotasks()
+    }
+
+    await clickBtn('开始迁移')
+    expect(onMigrateMock).toHaveBeenCalledWith('migrate')
+
+    await clickBtn('覆盖并迁移...')
+    const confirmBtn = findElements(lastTree, (el) => el.type === 'button' && el.text.includes('确认覆盖并迁移'))[0]
+    expect(confirmBtn).toBeDefined()
+
+    await clickBtn('返回')
+    await clickBtn('仅切换目录')
+
+    expect(modeCalled).toBe('switch_only')
+    expect(onCloseMock).toHaveBeenCalled()
+    unmountComponent()
   })
 })

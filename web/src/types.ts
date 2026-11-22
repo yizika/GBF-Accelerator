@@ -8,6 +8,8 @@ export interface RuntimeStatus {
   listen_port: number;
   control_port: number;
   upstream_proxy: string;
+  asset_upstream_proxy?: string;
+  effective_asset_upstream_proxy?: string;
   direct_mode: boolean;
   allow_lan: boolean;
   lan_ip?: string | null;
@@ -40,6 +42,8 @@ export interface RuntimeStatus {
     ram_items: number;
     ram_mb: number;
     cache_dir: string;
+    is_standard_dir?: boolean;
+    standard_cache_dir?: string;
   };
   telemetry?: TelemetrySummary;
   last_error: string;

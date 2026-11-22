@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gbf-proxy/config"
 )
 
 // MaxDiskDirectReadSize is the threshold (2MB) for RAM SLRU admission on disk hits.
@@ -42,6 +44,7 @@ type diskMeta struct {
 	Verified          bool   `json:"verified,omitempty"`
 	Size              int64  `json:"size,omitempty"`
 	MTimeNano         int64  `json:"mtime,omitempty"`
+	LegacyMTimeNano   int64  `json:"mtime_nano,omitempty"`
 	LegacyContentType string `json:"ContentType,omitempty"`
 }
 
@@ -79,6 +82,23 @@ type Manager struct {
 	generation         uint64
 	ramEnabled         atomic.Bool
 	autoRepair         atomic.Bool
+	beforeClearHook           func(relPath string)
+	beforeUnlinkHook          func(targetPath string)
+	metaIndexLoadMu           sync.Mutex
+	metaIndexLoadDone         chan struct{}
+	metaIndexSaveMu           sync.Mutex
+	metaIndexDirty            atomic.Bool
+	metaIndexLoaded           atomic.Bool
+	metaWritesSinceFlush      atomic.Int64
+	metaPeriodicFlushInFlight atomic.Bool
+}
+
+func (m *Manager) SetBeforeClearAllRemoveHookForTest(hook func(relPath string)) {
+	m.beforeClearHook = hook
+}
+
+func (m *Manager) SetBeforeUnlinkHookForTest(hook func(targetPath string)) {
+	m.beforeUnlinkHook = hook
 }
 
 var mimeFallbacks = map[string]string{
@@ -120,12 +140,14 @@ const (
 	defaultPersistWorkers  = 4
 	missingCacheShardCount = 16
 	diskMetaShardCount     = 16
+	diskMetaShardMaxItems  = 16384
 )
 
 type diskMetaEntry struct {
 	namespace       string
 	mtimeNano       int64
 	size            int64
+	accessTime      int64
 	contentType     string
 	contentEncoding string
 	etag            string
@@ -202,12 +224,12 @@ func (m *Manager) recordDiskPresence(key string, mtimeNano int64, size int64) {
 			hasMeta:   false,
 			verified:  false,
 		}
-		if len(shard.items) > 4096 {
+		if len(shard.items) > diskMetaShardMaxItems {
 			count := 0
 			for k := range shard.items {
 				delete(shard.items, k)
 				count++
-				if count >= 1024 {
+				if count >= 2048 {
 					break
 				}
 			}
@@ -217,28 +239,38 @@ func (m *Manager) recordDiskPresence(key string, mtimeNano int64, size int64) {
 }
 
 func (m *Manager) setDiskMeta(key string, entry diskMetaEntry) {
+	if entry.accessTime == 0 && entry.hasMeta {
+		entry.accessTime = time.Now().Unix()
+	}
 	shard := m.diskMetaShard(key)
 	shard.mu.Lock()
 	entry.exists = true
 	shard.items[key] = entry
-	if len(shard.items) > 4096 {
+	if len(shard.items) > diskMetaShardMaxItems {
 		count := 0
 		for k := range shard.items {
 			delete(shard.items, k)
 			count++
-			if count >= 1024 {
+			if count >= 2048 {
 				break
 			}
 		}
 	}
 	shard.mu.Unlock()
+	if entry.hasMeta {
+		m.markMetaIndexDirty()
+	}
 }
 
 func (m *Manager) deleteDiskMeta(key string) {
 	shard := m.diskMetaShard(key)
 	shard.mu.Lock()
+	_, existed := shard.items[key]
 	delete(shard.items, key)
 	shard.mu.Unlock()
+	if existed {
+		m.metaIndexDirty.Store(true)
+	}
 }
 
 func (m *Manager) clearConflictingPhysicalPathState(ns, cleanKey string) {
@@ -276,6 +308,9 @@ func parseExtFile(metaBytes []byte) (diskMeta, bool) {
 	}
 	if meta.ContentType == "" && meta.LegacyContentType != "" {
 		meta.ContentType = meta.LegacyContentType
+	}
+	if meta.MTimeNano == 0 && meta.LegacyMTimeNano != 0 {
+		meta.MTimeNano = meta.LegacyMTimeNano
 	}
 	return meta, true
 }
@@ -333,7 +368,6 @@ func (m *Manager) clearMissing() {
 	}
 }
 
-
 var tmpFileSeq atomic.Int64
 
 func NewManager(cacheBase string, ramMaxMB int) *Manager {
@@ -369,6 +403,11 @@ func NewManager(cacheBase string, ramMaxMB int) *Manager {
 		wg.Wait()
 		close(m.persistDone)
 	}()
+	if clean, _ := config.IsDirClean(cacheBase); clean {
+		_ = os.MkdirAll(cacheBase, 0755)
+		_ = EnsureRootMarker(cacheBase)
+	}
+	m.startAsyncMetaIndexLoad()
 	return m
 }
 
@@ -379,6 +418,8 @@ func (m *Manager) Close() {
 		case <-m.persistDone:
 		case <-time.After(3 * time.Second):
 		}
+		m.waitMetaIndexLoad(500 * time.Millisecond)
+		m.flushMetaIndexOnClose()
 	})
 }
 
@@ -412,11 +453,22 @@ func (m *Manager) SetCacheBase(base string) {
 
 	m.ramCache.Clear()
 	m.DisableBoost()
+	m.resetVolatileState("缓存目录已变更")
+	if clean, _ := config.IsDirClean(base); clean {
+		_ = os.MkdirAll(base, 0755)
+		_ = EnsureRootMarker(base)
+	}
+	m.startAsyncMetaIndexLoadWithBase(base, m.generation)
+}
+
+func (m *Manager) resetVolatileState(reason string) {
 	m.clearMissing()
 	m.clearDiskMeta()
 	m.clearTokenShards()
 	m.clearTempTokens()
-	m.invalidateSnapshots("缓存目录已变更")
+	m.invalidateSnapshots(reason)
+	m.metaIndexLoaded.Store(false)
+	m.metaIndexDirty.Store(false)
 }
 
 func (m *Manager) SetRAMEnabled(enabled bool) {
@@ -2411,37 +2463,134 @@ func (m *Manager) ClearRAM() {
 	m.ramCache.Clear()
 }
 
-func (m *Manager) ClearAll() (int, int64) {
+// (testBeforeClearAllRemoveHook moved to Manager field beforeClearAllRemoveHook)
+
+func (m *Manager) ClearAll() (int, int64, int) {
+	deleted, freed, skipped, _ := m.ClearAllWithError()
+	return deleted, freed, skipped
+}
+
+// ClearAllWithError reports a rejected root or filesystem failure so the control API
+// cannot confuse a safety refusal with a successful empty-cache clear.
+func (m *Manager) ClearAllWithError() (int, int64, int, error) {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
-	m.generation++
-	m.ClearRAM()
-	m.DisableBoost()
 	m.mu.RLock()
 	base := m.cacheBase
 	m.mu.RUnlock()
 
+	// Validate and pin the root before changing RAM, Boost, or cache generations.
+	if err := m.ValidateDestructiveCacheDir(); err != nil {
+		return 0, 0, 0, err
+	}
+
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return 0, 0, 0, err
+		}
+		// A missing cache directory contains no disk entries. Preserve the legacy
+		// behavior of clearing in-memory state without creating a new directory.
+		m.generation++
+		m.ClearRAM()
+		m.DisableBoost()
+		m.resetVolatileState("已执行全盘清空")
+		return 0, 0, 0, nil
+	}
+	defer root.Close()
+
+	m.generation++
+	m.ClearRAM()
+	m.DisableBoost()
+
 	var deletedFiles int
 	var freedBytes int64
+	var skippedFiles int
+
+	hasRootMarker := hasRootMarkerInRoot(root)
+	affectedDirs := make(map[string]struct{})
+
+	recordAffectedDir := func(fileRel string) {
+		for dir := filepath.Dir(fileRel); dir != "." && dir != "" && dir != "/"; dir = filepath.Dir(dir) {
+			if IsConfirmedCacheDirectory(filepath.ToSlash(dir)) {
+				affectedDirs[dir] = struct{}{}
+			}
+		}
+	}
+
+	removeEntry := func(targetRel string, origFi os.FileInfo) bool {
+		if m.beforeClearHook != nil {
+			m.beforeClearHook(targetRel)
+		}
+		if curFi, err := root.Lstat(targetRel); err == nil && curFi.Mode().IsRegular() && (origFi == nil || (os.SameFile(origFi, curFi) &&
+			curFi.Size() == origFi.Size() && curFi.ModTime().UnixNano() == origFi.ModTime().UnixNano())) && root.Remove(targetRel) == nil {
+			deletedFiles++
+			freedBytes += curFi.Size()
+			recordAffectedDir(targetRel)
+			return true
+		}
+		return false
+	}
 
 	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			if info, err := d.Info(); err == nil {
-				freedBytes += info.Size()
-			}
-			deletedFiles++
-			_ = os.Remove(p)
+		if err != nil || p == base {
+			return nil
 		}
+		rel, err := filepath.Rel(base, p)
+		if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") || d.IsDir() {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		if slashRel == RootMarkerFileName || slashRel == MetaIndexFileName || config.IsSystemJunk(filepath.Base(p)) {
+			return nil
+		}
+		entryFi, lstatErr := root.Lstat(rel)
+		if lstatErr != nil || !entryFi.Mode().IsRegular() {
+			if lstatErr == nil || !os.IsNotExist(lstatErr) {
+				skippedFiles++
+			}
+			return nil
+		}
+
+		if (strings.Contains(slashRel, ".tmp.") && IsAcceleratorTempFile(slashRel) && !m.isActiveTempFileLocked(p)) ||
+			(strings.Contains(slashRel, ".quarantine.") && IsAcceleratorQuarantineFile(slashRel)) {
+			if removeEntry(rel, entryFi) {
+				return nil
+			}
+		} else if !strings.HasSuffix(slashRel, ".ext") && isConfirmedCacheFileInRoot(root, rel, entryFi, hasRootMarker) {
+			if removeEntry(rel, entryFi) {
+				extRel := rel + ".ext"
+				if extFi, err := root.Lstat(extRel); err == nil && extFi.Mode().IsRegular() && removeEntry(extRel, extFi) {
+					return nil
+				}
+			}
+		}
+		skippedFiles++
 		return nil
 	})
 
-	m.clearMissing()
-	m.clearDiskMeta()
-	m.clearTokenShards()
-	m.clearTempTokens()
-	m.invalidateSnapshots("已执行全盘清空")
+	absBase, realBase := base, base
+	if abs, err := filepath.Abs(base); err == nil {
+		absBase, realBase = abs, abs
+	}
+	if real, err := filepath.EvalSymlinks(absBase); err == nil {
+		realBase = real
+	}
+	expectedRootFi, _ := os.Stat(absBase)
 
-	return deletedFiles, freedBytes
+	dirs := make([]string, 0, len(affectedDirs))
+	for d := range affectedDirs {
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	for _, relDir := range dirs {
+		_, _, _ = removeVerifiedEmptyDir(absBase, realBase, expectedRootFi, nil, filepath.Join(base, relDir), m.beforeUnlinkHook)
+	}
+
+	_ = root.Remove(MetaIndexFileName)
+	m.resetVolatileState("已执行全盘清空")
+
+	return deletedFiles, freedBytes, skippedFiles, nil
 }
 
 func (m *Manager) Stats() (items int, bytes int64) {
@@ -2465,43 +2614,115 @@ type SlimProgress struct {
 }
 
 func (m *Manager) AuditAndRepairWithProgress(progressCb func(p AuditProgress), cancelCh <-chan struct{}) map[string]interface{} {
+	if err := m.ValidateDestructiveCacheDir(); err != nil {
+		return map[string]interface{}{
+			"ok": false, "code": "CACHE_DIR_REQUIRES_RELOCATION",
+			"error": err.Error(), "destructive_operations_blocked": true,
+		}
+	}
 	m.mu.RLock()
 	base := m.cacheBase
 	m.mu.RUnlock()
+	if _, err := os.Lstat(base); os.IsNotExist(err) {
+		if progressCb != nil {
+			progressCb(AuditProgress{Done: true})
+		}
+		return map[string]interface{}{
+			"scanned": 0, "healthy": 0, "corrupted": 0, "skipped": 0,
+			"unverified_corrupted": 0, "temp_files_removed": 0,
+			"cancelled": false, "ok": true,
+		}
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return map[string]interface{}{"ok": false, "error": err.Error()}
+	}
+	defer root.Close()
+	hasRootMarker := hasRootMarkerInRoot(root)
 
-	scanned := 0
-	corrupted := 0
-	healthy := 0
-
-	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+	scanned, corrupted, healthy, skipped := 0, 0, 0, 0
+	unverifiedCorrupted := 0
+	tempFilesRemoved := 0
+	cancelled := false
+	emitProgress := func(done bool) {
+		if progressCb != nil {
+			progressCb(AuditProgress{Scanned: scanned, Healthy: healthy, Corrupted: corrupted, Done: done})
+		}
+	}
+	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, walkErr error) error {
 		select {
 		case <-cancelCh:
+			cancelled = true
 			return filepath.SkipAll
 		default:
 		}
-		if err != nil || d.IsDir() {
+		if walkErr != nil || d.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(p, ".ext") || strings.Contains(p, ".tmp.") || strings.Contains(p, ".quarantine") {
-			if strings.Contains(p, ".tmp.") {
-				m.persistMu.Lock()
-				if !m.isActiveTempFileLocked(p) {
-					_ = os.Remove(p)
-				}
-				m.persistMu.Unlock()
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			skipped++
+			return nil
+		}
+		rel, relErr := filepath.Rel(base, p)
+		if relErr != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			skipped++
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		if slashRel == RootMarkerFileName || slashRel == MetaIndexFileName || config.IsSystemJunk(filepath.Base(p)) ||
+			strings.Contains(slashRel, ".quarantine") || strings.HasSuffix(slashRel, ".ext") {
+			return nil
+		}
+		walkInfo, infoErr := d.Info()
+		if infoErr != nil || !walkInfo.Mode().IsRegular() {
+			skipped++
+			return nil
+		}
+		if strings.Contains(slashRel, ".tmp.") {
+			// A valid marker plus the exact temp-file writer grammar is required.
+			if !hasRootMarker || !IsAcceleratorTempFile(slashRel) {
+				skipped++
+				return nil
 			}
+			scanned++
+			m.persistMu.Lock()
+			if !m.isActiveTempFileLocked(p) {
+				if cur, err := root.Lstat(rel); err == nil && cur.Mode().IsRegular() && os.SameFile(walkInfo, cur) {
+					if root.Remove(rel) == nil {
+						tempFilesRemoved++
+					}
+				}
+			}
+			m.persistMu.Unlock()
+			if scanned%500 == 0 {
+				emitProgress(false)
+			}
+			return nil
+		}
+
+		rootInfo, statErr := root.Lstat(rel)
+		if statErr != nil || !rootInfo.Mode().IsRegular() || !os.SameFile(walkInfo, rootInfo) {
+			skipped++
+			return nil
+		}
+		if !isConfirmedCacheFileInRoot(root, rel, rootInfo, hasRootMarker) {
+			skipped++
+			return nil
+		}
+		ns, cleanKey, _, owned := resolveDiskFileOwner(base, p)
+		if !owned {
+			skipped++
 			return nil
 		}
 		scanned++
 
-		ns, cleanKey, _, ok := resolveDiskFileOwner(base, p)
-		if !ok {
-			return nil
-		}
-
-		if strings.HasSuffix(p, "set-error-handler.js") {
+		if strings.HasSuffix(slashRel, "set-error-handler.js") {
 			m.persistMu.Lock()
-			quarantined := m.CheckAndQuarantineTamperedJS(p)
+			current, currentErr := root.Lstat(rel)
+			quarantined := false
+			if currentErr == nil && current.Mode().IsRegular() && os.SameFile(rootInfo, current) {
+				quarantined = m.CheckAndQuarantineTamperedJS(p)
+			}
 			if quarantined {
 				corrupted++
 				shard, canonKey := m.tokenShardFor(ns, cleanKey)
@@ -2512,65 +2733,54 @@ func (m *Manager) AuditAndRepairWithProgress(progressCb func(p AuditProgress), c
 			}
 			m.persistMu.Unlock()
 			if quarantined {
+				if scanned%500 == 0 {
+					emitProgress(false)
+				}
 				return nil
 			}
 		}
 
-		isBad := false
-		info, iErr := d.Info()
-		if iErr != nil || info.Size() == 0 {
-			isBad = true
-		} else if !IsValidCacheFile(p, "", p) {
-			isBad = true
-		}
-
+		isBad := walkInfo.Size() == 0 || !IsValidCacheFile(p, "", p)
 		if isBad {
-			corrupted++
 			m.persistMu.Lock()
 			shard, canonKey := m.tokenShardFor(ns, cleanKey)
 			shard.mu.Lock()
-			bumpInvalidateTokenLocked(shard, canonKey)
-			_ = os.Remove(p)
-			_ = os.Remove(p + ".ext")
-			m.clearKeyMemoryState(ns, cleanKey)
+			if cur, err := root.Lstat(rel); err == nil && cur.Mode().IsRegular() && os.SameFile(rootInfo, cur) {
+				extRel := rel + ".ext"
+				extInfo, extErr := root.Lstat(extRel)
+				if root.Remove(rel) == nil {
+					bumpInvalidateTokenLocked(shard, canonKey)
+					m.clearKeyMemoryState(ns, cleanKey)
+					corrupted++
+					if extErr == nil && extInfo.Mode().IsRegular() {
+						_ = root.Remove(extRel)
+					}
+				}
+			} else {
+				skipped++
+			}
 			shard.mu.Unlock()
 			m.persistMu.Unlock()
 		} else {
 			healthy++
 		}
-
-		if progressCb != nil && scanned%500 == 0 {
-			progressCb(AuditProgress{
-				Scanned:   scanned,
-				Healthy:   healthy,
-				Corrupted: corrupted,
-				Done:      false,
-			})
+		if scanned%500 == 0 {
+			emitProgress(false)
 		}
 		return nil
 	})
-
 	if corrupted > 0 {
 		if m.ramBudget != nil && m.residentPool != nil && m.residentPool.Enabled() {
 			m.ramBudget.SyncSLRU(m.ramCache)
 		}
-		m.invalidateSnapshots("缓存体检清理了损坏文件")
+		m.invalidateSnapshots("缓存体检清理了已确认归属的损坏文件")
 	}
-
-	if progressCb != nil {
-		progressCb(AuditProgress{
-			Scanned:   scanned,
-			Healthy:   healthy,
-			Corrupted: corrupted,
-			Done:      true,
-		})
-	}
-
+	emitProgress(true)
 	return map[string]interface{}{
-		"scanned":   scanned,
-		"healthy":   healthy,
-		"corrupted": corrupted,
-		"ok":        true,
+		"scanned": scanned, "healthy": healthy, "corrupted": corrupted,
+		"unverified_corrupted": unverifiedCorrupted,
+		"temp_files_removed":   tempFilesRemoved,
+		"skipped":              skipped, "cancelled": cancelled, "ok": true,
 	}
 }
 
@@ -2594,54 +2804,200 @@ func (m *Manager) PruneStaleVersions(keepCount int) (int, int, int64) {
 }
 
 type warmupCandidate struct {
-	path    string
-	modTime time.Time
+	ns       string
+	cleanKey string
+	size     int64
+	recency  int64
+	version  int64
+	tier     int
+}
+
+func extractWarmupVersion(cleanLower string) int64 {
+	var rest string
+	if strings.HasPrefix(cleanLower, "assets/") {
+		rest = cleanLower[7:]
+	} else if strings.HasPrefix(cleanLower, "assets_en/") {
+		rest = cleanLower[10:]
+	} else if strings.HasPrefix(cleanLower, "assets_jp/") {
+		rest = cleanLower[10:]
+	} else {
+		return 0
+	}
+	slashIdx := strings.IndexByte(rest, '/')
+	if slashIdx <= 0 || slashIdx > 18 {
+		return 0
+	}
+	vStr := rest[:slashIdx]
+	for i := 0; i < len(vStr); i++ {
+		if vStr[i] < '0' || vStr[i] > '9' {
+			return 0
+		}
+	}
+	v, err := strconv.ParseInt(vStr, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func classifyWarmupTier(cleanLower string, version int64, topVersions map[int64]bool) int {
+	isCoreExt := strings.HasSuffix(cleanLower, ".js") ||
+		strings.HasSuffix(cleanLower, ".css") ||
+		strings.HasSuffix(cleanLower, ".json") ||
+		strings.HasSuffix(cleanLower, ".woff2") ||
+		strings.HasSuffix(cleanLower, ".woff")
+
+	isAnimScript := strings.Contains(cleanLower, "/cjs/") || strings.Contains(cleanLower, "/model/manifest/")
+	isCoreUI := strings.Contains(cleanLower, "/img/sp/ui/") ||
+		strings.Contains(cleanLower, "/img/sp/assets/") ||
+		strings.Contains(cleanLower, "/img/sp/css_img/")
+
+	score := 100
+	if isCoreExt && !isAnimScript {
+		score = 300
+		if version == 0 || topVersions[version] {
+			score += 100
+		}
+	} else if isAnimScript || isCoreUI {
+		score = 200
+		if version == 0 || topVersions[version] {
+			score += 50
+		}
+	} else if version == 0 || topVersions[version] {
+		score += 20
+	}
+	return score
 }
 
 func (m *Manager) Warmup(maxItems int) int {
 	if maxItems <= 0 {
 		maxItems = 1500
 	}
+	m.waitMetaIndexLoad(1500 * time.Millisecond)
+
 	m.mu.RLock()
 	base := m.cacheBase
 	m.mu.RUnlock()
 
 	var candidates []warmupCandidate
+	versionSet := make(map[int64]struct{}, 32)
 
-	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
+	if m.metaIndexLoaded.Load() && m.diskMetaCount() > 0 {
+		for i := range m.diskMetaShards {
+			shard := &m.diskMetaShards[i]
+			shard.mu.RLock()
+			for ramKey, meta := range shard.items {
+				if !meta.exists || !meta.hasMeta || meta.size <= 0 || meta.size > MaxDiskDirectReadSize {
+					continue
+				}
+				ns := sanitizeNamespace(meta.namespace)
+				cleanKey := ramKey
+				if ns != "gbf" {
+					prefix := ns + "\x00"
+					if strings.HasPrefix(ramKey, prefix) {
+						cleanKey = ramKey[len(prefix):]
+					}
+				}
+				cleanLower := strings.ToLower(cleanKey)
+				ver := extractWarmupVersion(cleanLower)
+				if ver > 0 {
+					versionSet[ver] = struct{}{}
+				}
+				recency := meta.mtimeNano
+				if atNano := meta.accessTime * int64(time.Second); atNano > recency {
+					recency = atNano
+				}
+				candidates = append(candidates, warmupCandidate{
+					ns:       ns,
+					cleanKey: cleanKey,
+					size:     meta.size,
+					recency:  recency,
+					version:  ver,
+				})
+			}
+			shard.mu.RUnlock()
 		}
-		if strings.HasSuffix(p, ".ext") || strings.Contains(p, ".tmp.") || strings.Contains(p, ".quarantine") {
+	} else {
+		_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			baseName := d.Name()
+			if baseName == RootMarkerFileName || baseName == MetaIndexFileName || config.IsSystemJunk(baseName) {
+				return nil
+			}
+			if strings.HasSuffix(p, ".ext") || strings.Contains(p, ".tmp.") || IsAcceleratorQuarantineFile(p) {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || info.Size() == 0 || info.Size() > MaxDiskDirectReadSize {
+				return nil
+			}
+			ns, cleanKey, _, ok := resolveDiskFileOwner(base, p)
+			if !ok {
+				return nil
+			}
+			ver := extractWarmupVersion(strings.ToLower(cleanKey))
+			if ver > 0 {
+				versionSet[ver] = struct{}{}
+			}
+			candidates = append(candidates, warmupCandidate{
+				ns:       ns,
+				cleanKey: cleanKey,
+				size:     info.Size(),
+				recency:  info.ModTime().UnixNano(),
+				version:  ver,
+			})
 			return nil
-		}
-		info, err := d.Info()
-		if err != nil || info.Size() == 0 || info.Size() > MaxDiskDirectReadSize {
-			return nil
-		}
-		candidates = append(candidates, warmupCandidate{
-			path:    p,
-			modTime: info.ModTime(),
 		})
-		return nil
-	})
+	}
+
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	topVersions := make(map[int64]bool, 3)
+	if len(versionSet) > 0 {
+		vers := make([]int64, 0, len(versionSet))
+		for v := range versionSet {
+			vers = append(vers, v)
+		}
+		sort.Slice(vers, func(i, j int) bool { return vers[i] > vers[j] })
+		for i := 0; i < len(vers) && i < 3; i++ {
+			topVersions[vers[i]] = true
+		}
+	}
+
+	for i := range candidates {
+		candidates[i].tier = classifyWarmupTier(strings.ToLower(candidates[i].cleanKey), candidates[i].version, topVersions)
+	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].modTime.After(candidates[j].modTime)
+		if candidates[i].tier != candidates[j].tier {
+			return candidates[i].tier > candidates[j].tier
+		}
+		return candidates[i].recency > candidates[j].recency
 	})
 
-	if len(candidates) > maxItems {
-		candidates = candidates[:maxItems]
+	var budgetLimit int64
+	if m.ramCache != nil {
+		if maxBytes := m.ramCache.MaxBytes(); maxBytes > 0 {
+			budgetLimit = (maxBytes * 4) / 5
+		}
 	}
 
 	loaded := 0
+	var loadedBytes int64
 	for _, c := range candidates {
-		ns, cleanKey, _, ok := resolveDiskFileOwner(base, c.path)
-		if !ok {
+		if loaded >= maxItems {
+			break
+		}
+		if budgetLimit > 0 && loadedBytes+c.size > budgetLimit {
 			continue
 		}
-		if item, _ := m.GetWithNamespace(ns, cleanKey); item != nil {
+		if item, _ := m.GetWithNamespace(c.ns, c.cleanKey); item != nil {
 			loaded++
+			loadedBytes += c.size
 		}
 	}
 	return loaded

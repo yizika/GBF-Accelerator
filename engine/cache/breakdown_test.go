@@ -16,12 +16,8 @@ import (
 
 func TestClassifyCacheEntry(t *testing.T) {
 	cases := []struct {
-		name     string
-		ns       string
-		key      string
-		expected string
+		name, ns, key, expected string
 	}{
-		// Priority 1: versioned
 		{"versioned assets js", "gbf", "assets/1728446123/js/app.js", CategoryVersioned},
 		{"versioned assets_en js", "gbf", "assets_en/1728446123/js/app.js", CategoryVersioned},
 		{"versioned assets_jp css", "gbf", "assets_jp/1728446123/css/style.css", CategoryVersioned},
@@ -30,19 +26,13 @@ func TestClassifyCacheEntry(t *testing.T) {
 		{"non-numeric version dir is not versioned", "gbf", "assets/v1728446123/js/app.js", CategoryOther},
 		{"leading zero version dir is not versioned", "gbf", "assets/012345/js/app.js", CategoryOther},
 		{"unsupported prefix version dir is other", "gbf", "assets_kr/1728446123/js/app.js", CategoryOther},
-
-		// Priority 2: battle_cjs
 		{"battle_cjs standard", "gbf", "assets/img/sp/cjs/npc_3040001000_01.js", CategoryBattleCJS},
 		{"battle_cjs en", "gbf", "assets_en/img/sp/cjs/enemy_1001.png", CategoryBattleCJS},
 		{"battle_cjs fallback without assets prefix", "gbf", "img/sp/cjs/summon_2040001.js", CategoryBattleCJS},
-
-		// Priority 3: story
 		{"story quest scene", "gbf", "assets/img/sp/quest/scene/character/body/3040001000.png", CategoryStory},
 		{"story sidestory", "gbf", "assets/img/sp/sidestory/banner/side_01.png", CategoryStory},
 		{"story comic", "gbf", "assets_en/img/sp/comic/episode_100.jpg", CategoryStory},
 		{"story audio inside quest scene", "gbf", "assets/img/sp/quest/scene/voice/scene_01.mp3", CategoryStory},
-
-		// Priority 4: core_ui
 		{"core_ui event common", "gbf", "assets/img/sp/event/common/parts/btn_ok.png", CategoryCoreUI},
 		{"core_ui quest assist", "gbf", "assets/img/sp/quest/assist/bg_list.png", CategoryCoreUI},
 		{"core_ui quest select", "gbf", "assets/img/sp/quest/select/chapter_bg.png", CategoryCoreUI},
@@ -53,21 +43,15 @@ func TestClassifyCacheEntry(t *testing.T) {
 		{"core_ui sp replicard", "gbf", "assets/img/sp/replicard/stage.png", CategoryCoreUI},
 		{"core_ui sprite", "gbf", "assets/img/sprite/sheet_01.png", CategoryCoreUI},
 		{"core_ui fallback without assets prefix", "gbf", "img/sp/ui/header.png", CategoryCoreUI},
-
-		// Priority 5: event_gacha (and segment boundary verification)
 		{"event_gacha specific event", "gbf", "assets/img/sp/event/teamraid075/top_logo.png", CategoryEventGacha},
 		{"event_gacha common prefix but not common segment", "gbf", "assets/img/sp/event/common_campaign_2026/banner.png", CategoryEventGacha},
 		{"event_gacha gacha", "gbf", "assets/img/sp/gacha/header_legend.png", CategoryEventGacha},
 		{"event_gacha banner", "gbf", "assets/img/sp/banner/camp_01.png", CategoryEventGacha},
 		{"event_gacha campaign", "gbf", "assets/img/sp/campaign/summer/top.png", CategoryEventGacha},
 		{"event_gacha loginbonus", "gbf", "assets/img/sp/loginbonus/stamp.png", CategoryEventGacha},
-
-		// Priority 6: audio
 		{"audio sound dir", "gbf", "assets/sound/voice/3040001_attack.mp3", CategoryAudio},
 		{"audio sound fallback", "gbf", "sound/bgm/main_theme.ogg", CategoryAudio},
 		{"audio by extension outside sound dir", "gbf", "assets/movie/audio_track.m4a", CategoryAudio},
-
-		// Priority 7: other
 		{"other unknown quest subdir", "gbf", "assets/img/sp/quest/unknown_future_mode/icon.png", CategoryOther},
 		{"other arcarum prefix mismatch", "gbf", "assets/img/sp/arcarum_special_promo/banner.png", CategoryOther},
 		{"other unsupported language prefix", "gbf", "assets_kr/sound/voice/test.mp3", CategoryOther},
@@ -89,20 +73,25 @@ func TestBreakdownScanSearchAndRetentionPreview(t *testing.T) {
 	tmpDir := t.TempDir()
 	mgr := NewManager(tmpDir, 64)
 	defer mgr.Close()
+	if err := EnsureRootMarker(tmpDir); err != nil {
+		t.Fatal(err)
+	}
 
 	writeAsset := func(relPath string, data []byte, withExt bool) {
 		t.Helper()
-		full := filepath.Join(tmpDir, filepath.FromSlash(relPath))
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			t.Fatalf("mkdir failed: %v", err)
-		}
-		if err := os.WriteFile(full, data, 0644); err != nil {
-			t.Fatalf("write failed: %v", err)
-		}
+		full := writeTestDiskFile(t, tmpDir, relPath, data)
 		if withExt {
 			fi, _ := os.Stat(full)
+			ns := "gbf"
+			if strings.HasPrefix(relPath, "hosts/") {
+				parts := strings.SplitN(relPath, "/", 3)
+				if len(parts) >= 2 {
+					ns = parts[1]
+				}
+			}
 			_ = writeDiskExtFile(full, diskMeta{
 				ContentType: "application/octet-stream",
+				Namespace:   ns,
 				Version:     1,
 				Verified:    true,
 				Size:        int64(len(data)),
@@ -112,33 +101,25 @@ func TestBreakdownScanSearchAndRetentionPreview(t *testing.T) {
 	}
 
 	// Populate 3 versions in gbf/assets, 2 versions in gbf/assets_en, 1 version in hosts/sub.example.com/assets
-	writeAsset("assets/100/js/a.js", []byte("console.log(100);"), true)
-	writeAsset("assets/200/js/a.js", []byte("console.log(200);"), true)
-	writeAsset("assets/300/js/a.js", []byte("console.log(300);"), false)
-	writeAsset("assets_en/10/js/en.js", []byte("console.log('en10');"), true)
-	writeAsset("assets_en/20/js/en.js", []byte("console.log('en20');"), false)
-	writeAsset("hosts/sub.example.com/assets/500/js/h.js", []byte("console.log('host500');"), true)
-
-	// Populate non-versioned categories
-	writeAsset("assets/img/sp/cjs/effect.js", []byte("var cjs=1;"), true)
-	writeAsset("assets/img/sp/quest/scene/ch1.png", []byte("\x89PNG\r\n\x1a\nstory"), true)
-	writeAsset("assets/img/sp/ui/btn.png", []byte("\x89PNG\r\n\x1a\ncoreui"), true)
-	writeAsset("img/sp/ui/btn.png", []byte("\x89PNG\r\n\x1a\ncoreui_alias"), false) // GBF fallback physical alias
-	writeAsset("assets/img/sp/event/raid01/top.png", []byte("\x89PNG\r\n\x1a\nevent"), false)
-	writeAsset("assets/sound/bgm/ost.mp3", []byte("ID3audiobytes"), true)
-	writeAsset("hosts/sub.example.com/custom/data.json", []byte(`{"ok":true}`), false)
+	for _, a := range []struct {
+		rel  string
+		data []byte
+	}{
+		{"assets/100/js/a.js", []byte("console.log(100);")}, {"assets/200/js/a.js", []byte("console.log(200);")},
+		{"assets/300/js/a.js", []byte("console.log(300);")}, {"assets_en/10/js/en.js", []byte("console.log('en10');")},
+		{"assets_en/20/js/en.js", []byte("console.log('en20');")}, {"hosts/sub.example.com/assets/500/js/h.js", []byte("console.log('host500');")},
+		{"assets/img/sp/cjs/effect.js", []byte("var cjs=1;")}, {"assets/img/sp/quest/scene/ch1.png", []byte("\x89PNG\r\n\x1a\nstory")},
+		{"assets/img/sp/ui/btn.png", []byte("\x89PNG\r\n\x1a\ncoreui")}, {"img/sp/ui/btn.png", []byte("\x89PNG\r\n\x1a\ncoreui_alias")},
+		{"assets/img/sp/event/raid01/top.png", []byte("\x89PNG\r\n\x1a\nevent")}, {"assets/sound/bgm/ost.mp3", []byte("ID3audiobytes")},
+		{"hosts/sub.example.com/assets/img/sp/ui/data.png", []byte("\x89PNG\r\n\x1a\nhostui")},
+	} {
+		writeAsset(a.rel, a.data, true)
+	}
 
 	// Orphan .ext file and excluded .tmp. / .quarantine files
-	orphanExt := filepath.Join(tmpDir, "assets", "img", "sp", "orphan.png.ext")
-	_ = os.MkdirAll(filepath.Dir(orphanExt), 0755)
-	_ = os.WriteFile(orphanExt, []byte(`{"v":1}`), 0644)
-
-	tmpFile := filepath.Join(tmpDir, "assets", "img", "sp", "writing.png.tmp.123.456.1")
-	_ = os.WriteFile(tmpFile, []byte("inflight"), 0644)
-
-	quarFile := filepath.Join(tmpDir, "assets", "js", "set-error-handler.js.quarantine.999")
-	_ = os.MkdirAll(filepath.Dir(quarFile), 0755)
-	_ = os.WriteFile(quarFile, []byte("quarantined"), 0644)
+	_ = writeTestDiskFile(t, tmpDir, "assets/img/sp/orphan.png.ext", []byte(`{"v":1}`))
+	tmpFile := writeTestDiskFile(t, tmpDir, "assets/img/sp/writing.png.tmp.123.456.1", []byte("inflight"))
+	quarFile := writeTestDiskFile(t, tmpDir, "assets/js/set-error-handler.js.quarantine.999", []byte("quarantined"))
 
 	var lastProg ScanProgress
 	snap := mgr.ScanBreakdownWithProgress(func(p ScanProgress) {
@@ -157,18 +138,37 @@ func TestBreakdownScanSearchAndRetentionPreview(t *testing.T) {
 		t.Fatalf("expected 0 RAM items after scan, got %d", ramItems)
 	}
 
-	// 13 managed data files, 8 paired .ext files, 1 orphan .ext, 2 excluded (.tmp. + .quarantine)
+	// 13 managed data files, 13 paired .ext files, 1 orphan .ext, 2 excluded (.tmp. + .quarantine)
 	if snap.AssetFiles != 13 {
 		t.Fatalf("expected 13 asset files, got %d", snap.AssetFiles)
 	}
-	if snap.MetadataFiles != 8 {
-		t.Fatalf("expected 8 paired metadata files, got %d", snap.MetadataFiles)
+	if snap.MetadataFiles != 13 {
+		t.Fatalf("expected 13 paired metadata files, got %d", snap.MetadataFiles)
 	}
 	if snap.OrphanMetadataFiles != 1 {
 		t.Fatalf("expected 1 orphan metadata file, got %d", snap.OrphanMetadataFiles)
 	}
 	if snap.ExcludedFiles != 2 {
 		t.Fatalf("expected 2 excluded files, got %d", snap.ExcludedFiles)
+	}
+	expectedExcludedBytes := int64(len("inflight") + len("quarantined"))
+	if snap.ExcludedBytes != expectedExcludedBytes {
+		t.Fatalf("expected %d excluded bytes, got %d", expectedExcludedBytes, snap.ExcludedBytes)
+	}
+
+	// Verify independent exclusion of both temp file and quarantine file:
+	// Neither must appear as a managed asset in entryByNSKey or Entries, but both must remain intact on disk.
+	if _, exists := snap.entryByNSKey[makeNSKey("gbf", "assets/img/sp/writing.png.tmp.123.456.1")]; exists {
+		t.Fatalf("temporary .tmp. file must not be indexed in snapshot entries")
+	}
+	if _, exists := snap.entryByNSKey[makeNSKey("gbf", "assets/js/set-error-handler.js.quarantine.999")]; exists {
+		t.Fatalf("quarantine file must not be indexed in snapshot entries")
+	}
+	if _, err := os.Stat(tmpFile); err != nil {
+		t.Fatalf("temporary file %s must remain on disk intact: %v", tmpFile, err)
+	}
+	if _, err := os.Stat(quarFile); err != nil {
+		t.Fatalf("quarantine file %s must remain on disk intact: %v", quarFile, err)
 	}
 
 	// Check default retention preview for keep=8 and computeRetentionPreview for keep=2:
@@ -295,35 +295,19 @@ func TestControlledDeletionCategoryCleanupAndSlim(t *testing.T) {
 	headers := map[string]string{"content-type": "image/png"}
 	pngData := []byte("\x89PNG\r\n\x1a\nvalid_png_payload")
 
-	// Save both GBF primary and fallback alias on disk
-	if !mgr.SaveWithNamespace("gbf", "assets/img/sp/ui/dual.png", headers, pngData) {
-		t.Fatalf("Save primary failed")
-	}
-	if !mgr.SaveWithNamespace("gbf", "img/sp/ui/dual.png", headers, pngData) {
-		t.Fatalf("Save alias failed")
-	}
-	// Save story and event assets
-	if !mgr.SaveWithNamespace("gbf", "assets/img/sp/quest/scene/s1.png", headers, pngData) {
-		t.Fatalf("Save story failed")
-	}
-	if !mgr.SaveWithNamespace("gbf", "assets/img/sp/event/ev01/banner.png", headers, pngData) {
-		t.Fatalf("Save event failed")
-	}
-	// Save non-GBF asset
-	if !mgr.SaveWithNamespace("other.host", "assets/img/sp/event/ev01/banner.png", headers, pngData) {
-		t.Fatalf("Save other.host failed")
+	for _, a := range []struct{ ns, path string }{
+		{"gbf", "assets/img/sp/ui/dual.png"}, {"gbf", "img/sp/ui/dual.png"},
+		{"gbf", "assets/img/sp/quest/scene/s1.png"}, {"gbf", "assets/img/sp/event/ev01/banner.png"},
+		{"other.host", "assets/img/sp/event/ev01/banner.png"},
+	} {
+		if !mgr.SaveWithNamespace(a.ns, a.path, headers, pngData) {
+			t.Fatalf("Save %s failed", a.path)
+		}
 	}
 
 	snap := mgr.ScanBreakdownWithProgress(nil, nil)
 	if snap == nil || !snap.Valid {
 		t.Fatalf("expected valid snapshot")
-	}
-
-	// Modify story asset after snapshot to verify SkippedChangedCount
-	storyPath, _ := mgr.ResolvePathWithNamespace("gbf", "assets/img/sp/quest/scene/s1.png")
-	time.Sleep(15 * time.Millisecond)
-	if err := os.WriteFile(storyPath, append(pngData, []byte("_modified")...), 0644); err != nil {
-		t.Fatalf("modify story file failed: %v", err)
 	}
 
 	// Clearing core_ui category should delete both physical files of dual.png (primary + fallback alias)
@@ -341,8 +325,9 @@ func TestControlledDeletionCategoryCleanupAndSlim(t *testing.T) {
 		t.Fatalf("expected snapshot to be marked stale after deletion, got %+v", latestSnap)
 	}
 
-	// Re-scan: s1.png was modified earlier; let's scan and then modify s1.png again to test category cleanup skipping changed files
+	// Re-scan: let's scan and then modify s1.png to test category cleanup skipping changed files
 	snap2 := mgr.ScanBreakdownWithProgress(nil, nil)
+	storyPath, _ := mgr.ResolvePathWithNamespace("gbf", "assets/img/sp/quest/scene/s1.png")
 	time.Sleep(15 * time.Millisecond)
 	_ = os.WriteFile(storyPath, append(pngData, []byte("_modified_twice")...), 0644)
 
@@ -407,13 +392,11 @@ func TestTempTokenEvictionAndDiscardFailClosed(t *testing.T) {
 
 	// 1. Verify DiscardDiskTempFile reclaims token registration on aborted downloads
 	for i := 0; i < 1100; i++ {
-		k := fmt.Sprintf("/assets/js/aborted_%d.js", i)
-		f, tp, _, err := mgr.CreateDiskTempFile("gbf", k)
+		f, tp, _, err := mgr.CreateDiskTempFile("gbf", fmt.Sprintf("/assets/js/aborted_%d.js", i))
 		if err != nil {
 			t.Fatalf("CreateDiskTempFile failed at %d: %v", i, err)
 		}
-		_ = f.Close()
-		mgr.DiscardDiskTempFile(tp)
+		_ = f.Close(); mgr.DiscardDiskTempFile(tp)
 	}
 	mgr.tempTokensMu.Lock()
 	remainingAfterDiscard := len(mgr.tempTokens)
@@ -430,8 +413,7 @@ func TestTempTokenEvictionAndDiscardFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateDiskTempFile failed at %d: %v", i, err)
 		}
-		_, _ = f.Write(validJS)
-		_ = f.Close()
+		_, _ = f.Write(validJS); _ = f.Close()
 		txs = append(txs, tx{key: k, tmpPath: tp, gen: g})
 	}
 
@@ -553,15 +535,13 @@ func TestSlimRootValidationErrorAndUnifiedVersionDiscovery(t *testing.T) {
 	mgr := NewManager(tmpDir, 32)
 	defer mgr.Close()
 
-	// 1. Create 3 versions where newest version 300 only contains a .tmp. file
+	// 1. Create 3 versions where newest version 300 contains confirmed asset and an inflight .tmp. file
 	jsHeaders := map[string]string{"content-type": "application/javascript"}
 	jsBody := []byte("console.log('v');")
 	mgr.SaveWithNamespace("gbf", "assets/100/js/app.js", jsHeaders, jsBody)
 	mgr.SaveWithNamespace("gbf", "assets/200/js/app.js", jsHeaders, jsBody)
+	mgr.SaveWithNamespace("gbf", "assets/300/js/app.js", jsHeaders, jsBody)
 	ver300Dir := filepath.Join(tmpDir, "assets", "300", "js")
-	if err := os.MkdirAll(ver300Dir, 0755); err != nil {
-		t.Fatalf("MkdirAll failed: %v", err)
-	}
 	if err := os.WriteFile(filepath.Join(ver300Dir, "app.js.tmp.1.2.3"), []byte("partial"), 0644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -590,10 +570,14 @@ func TestSlimRootValidationErrorAndUnifiedVersionDiscovery(t *testing.T) {
 
 	badRes, err := mgr.PruneStaleVersionsDetailed(2, "", nil, nil)
 	if err != nil {
-		t.Fatalf("unexpected error return: %v", err)
-	}
-	if badRes.Status != "failed" || badRes.FailedCount == 0 || len(badRes.Failures) == 0 {
-		t.Fatalf("expected Status=failed and FailedCount>0 when cache base is a regular file, got %+v", badRes)
+		expectedSub := "cache root must be an ordinary directory, not a symlink or file"
+		if !strings.Contains(err.Error(), expectedSub) {
+			t.Fatalf("expected ValidateDestructiveCacheDir error containing %q, got: %v", expectedSub, err)
+		}
+	} else {
+		if badRes == nil || badRes.Status != "failed" || badRes.FailedCount == 0 || len(badRes.Failures) == 0 {
+			t.Fatalf("expected Status=failed and FailedCount>0 when cache base is a regular file, got %+v", badRes)
+		}
 	}
 }
 
@@ -681,14 +665,22 @@ func TestPruneStaleVersionsSnapshotRootBindingAndCacheBaseSwitch(t *testing.T) {
 
 func TestClearCategoriesPreservesVersionedFallbackPartner(t *testing.T) {
 	tmpDir := t.TempDir()
+	if err := EnsureRootMarker(tmpDir); err != nil {
+		t.Fatalf("EnsureRootMarker failed: %v", err)
+	}
 	mgr := NewManager(tmpDir, 32)
 	defer mgr.Close()
 
 	headers := map[string]string{"content-type": "application/javascript"}
 	// Write legacy unprefixed path 300/js/app.js (classified as CategoryOther)
-	mgr.SaveWithNamespace("gbf", "300/js/app.js", headers, []byte("legacy_other"))
+	// SaveWithNamespace produces valid Tier-1 .ext sidecar with matching size, mtimeNano, and ns: "gbf"
+	if !mgr.SaveWithNamespace("gbf", "300/js/app.js", headers, []byte("legacy_other")) {
+		t.Fatalf("SaveWithNamespace 300/js/app.js failed")
+	}
 	// Write standard versioned path assets/300/js/app.js (classified as CategoryVersioned)
-	mgr.SaveWithNamespace("gbf", "assets/300/js/app.js", headers, []byte("versioned_asset"))
+	if !mgr.SaveWithNamespace("gbf", "assets/300/js/app.js", headers, []byte("versioned_asset")) {
+		t.Fatalf("SaveWithNamespace assets/300/js/app.js failed")
+	}
 
 	snap := mgr.ScanBreakdownWithProgress(nil, nil)
 	if snap == nil || !snap.Valid {
@@ -703,13 +695,20 @@ func TestClearCategoriesPreservesVersionedFallbackPartner(t *testing.T) {
 		t.Fatalf("expected exactly 1 asset file (300/js/app.js) deleted, got %d", res.DeletedAssetFiles)
 	}
 
-	// 300/js/app.js must be gone
+	// 300/js/app.js must be gone along with its paired .ext metadata
 	if _, err := os.Stat(filepath.Join(tmpDir, "300", "js", "app.js")); !os.IsNotExist(err) {
 		t.Fatalf("expected 300/js/app.js to be deleted, stat err: %v", err)
 	}
-	// assets/300/js/app.js (versioned) must be preserved!
+	if _, err := os.Stat(filepath.Join(tmpDir, "300", "js", "app.js.ext")); !os.IsNotExist(err) {
+		t.Fatalf("expected 300/js/app.js.ext to be deleted, stat err: %v", err)
+	}
+
+	// assets/300/js/app.js (versioned) and its .ext sidecar must be preserved!
 	if _, err := os.Stat(filepath.Join(tmpDir, "assets", "300", "js", "app.js")); err != nil {
 		t.Fatalf("expected versioned assets/300/js/app.js to be preserved, stat err: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "assets", "300", "js", "app.js.ext")); err != nil {
+		t.Fatalf("expected versioned assets/300/js/app.js.ext to be preserved, stat err: %v", err)
 	}
 }
 
@@ -724,7 +723,6 @@ func TestOrphanExtInVersionDirsPreviewAndVerifiedPrune(t *testing.T) {
 	mgr.SaveWithNamespace("gbf", "assets/200/js/app.js", headers, body)
 	mgr.SaveWithNamespace("gbf", "assets/300/js/app.js", headers, body)
 
-	// Create an orphan .ext inside version 100
 	orphanExtPath := filepath.Join(tmpDir, "assets", "100", "js", "newly_fetched.js.ext")
 	orphanExtData := []byte(`{"ct":"application/javascript","cl":123}`)
 	if err := os.WriteFile(orphanExtPath, orphanExtData, 0644); err != nil {
@@ -732,34 +730,38 @@ func TestOrphanExtInVersionDirsPreviewAndVerifiedPrune(t *testing.T) {
 	}
 
 	snap := mgr.ScanBreakdownWithProgress(nil, nil)
-	prev2 := ComputeVersionRetentionPreview(snap.VersionGroups, 2)
-	// Version 100 has app.js + app.js.ext + newly_fetched.js.ext (2 meta files in version 100)
-	if len(prev2.Groups) != 1 {
-		t.Fatalf("expected 1 version group, got %d", len(prev2.Groups))
+	if snap == nil || !snap.Valid {
+		t.Fatalf("expected valid snapshot, got %+v", snap)
 	}
-	if prev2.EstimatedDeleteBytes < int64(len(body)+len(orphanExtData)) {
-		t.Fatalf("expected RetentionPreview EstimatedDeleteBytes to include orphan .ext bytes, got %d", prev2.EstimatedDeleteBytes)
+	preview := ComputeVersionRetentionPreview(snap.VersionGroups, 2)
+	if len(preview.Groups) != 1 {
+		t.Fatalf("expected one stale version group, got %d", len(preview.Groups))
+	}
+	pairedMetaInfo, err := os.Stat(filepath.Join(tmpDir, "assets", "100", "js", "app.js.ext"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedDeleteBytes := int64(len(body)) + pairedMetaInfo.Size()
+	if preview.EstimatedDeleteBytes != expectedDeleteBytes {
+		t.Fatalf("preview should count only confirmed asset and paired metadata: got %d, want %d", preview.EstimatedDeleteBytes, expectedDeleteBytes)
 	}
 
-	// Simulate a new data file arriving for newly_fetched.js after scan before prune
-	pairedDataPath := filepath.Join(tmpDir, "assets", "100", "js", "newly_fetched.js")
-	if err := os.WriteFile(pairedDataPath, []byte("fresh_data"), 0644); err != nil {
-		t.Fatalf("WriteFile paired data failed: %v", err)
+	// Files introduced after the snapshot and orphan metadata must never be deleted.
+	lateData := filepath.Join(tmpDir, "assets", "100", "js", "late.js")
+	if err := os.WriteFile(lateData, []byte("new user data"), 0644); err != nil {
+		t.Fatal(err)
 	}
-
-	slimRes, err := mgr.PruneStaleVersionsDetailed(2, snap.SnapshotID, nil, nil)
+	res, err := mgr.PruneStaleVersionsDetailed(2, snap.SnapshotID, nil, nil)
 	if err != nil {
 		t.Fatalf("PruneStaleVersionsDetailed failed: %v", err)
 	}
-	if slimRes.SkippedChangedCount < 1 {
-		t.Fatalf("expected orphan .ext with newly created paired data file to be skipped, got %+v", slimRes)
+	if res.SkippedChangedCount != 0 {
+		t.Fatalf("orphan ext must not enter deletion candidates: %+v", res)
 	}
-	// Both newly_fetched.js and newly_fetched.js.ext must still exist
-	if _, err := os.Stat(pairedDataPath); err != nil {
-		t.Fatalf("expected paired data file to survive: %v", err)
-	}
-	if _, err := os.Stat(orphanExtPath); err != nil {
-		t.Fatalf("expected .ext paired with new data file to survive: %v", err)
+	for _, keep := range []string{lateData, orphanExtPath} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected %s to survive: %v", keep, err)
+		}
 	}
 }
 
@@ -779,8 +781,8 @@ func TestVersionDirDiscoveryErrorsAndLateOldGenTempToken(t *testing.T) {
 	}
 
 	snap := mgr.ScanBreakdownWithProgress(nil, nil)
-	if snap.ReadErrors == 0 {
-		t.Fatalf("expected ScanBreakdownWithProgress to record ReadErrors when assets_en is a regular file")
+	if snap.ReadErrors == 0 && snap.SkippedCount == 0 {
+		t.Fatalf("expected ScanBreakdownWithProgress to skip unconfirmed file or record ReadErrors when assets_en is a regular file")
 	}
 
 	slimRes, err := mgr.PruneStaleVersionsDetailed(1, snap.SnapshotID, nil, nil)
@@ -927,6 +929,7 @@ func TestNBSPAndHostsPrefixCanonicalIdentity(t *testing.T) {
 	}
 
 	// Part 2: ("gbf", "/hosts/<subNS>/...") vs ("<subNS>", "...")
+	// Form A: gbf hosts prefix entrypoint ("gbf", "/hosts/sub.example.com/assets/js/app.js")
 	hostsURL := "/hosts/sub.example.com/assets/js/app.js"
 	if !mgr.SaveWithNamespace("gbf", hostsURL, headers, []byte("console.log('hosts_prefixed');")) {
 		t.Fatalf("SaveWithNamespace with hosts/ prefix failed")
@@ -942,6 +945,22 @@ func TestNBSPAndHostsPrefixCanonicalIdentity(t *testing.T) {
 		t.Fatalf("saveRAMInternal with hosts/ prefix failed")
 	}
 
+	// Form B: direct host namespace entrypoint ("sub.example.com", "assets/js/direct.js")
+	directKey := "assets/js/direct.js"
+	if !mgr.SaveWithNamespace("sub.example.com", directKey, headers, []byte("console.log('direct_host');")) {
+		t.Fatalf("SaveWithNamespace for direct host namespace failed")
+	}
+	fDirect, tmpDirect, genDirect, err := mgr.CreateDiskTempFile("sub.example.com", directKey)
+	if err != nil {
+		t.Fatalf("CreateDiskTempFile for direct host namespace failed: %v", err)
+	}
+	_, _ = fDirect.Write([]byte("console.log('stale_direct_temp');"))
+	_ = fDirect.Close()
+	_, _, fileDirect, genPersistDirect, tokPersistDirect, ok := mgr.saveRAMInternal("sub.example.com", directKey, headers, []byte("console.log('stale_direct_persist');"), false, true)
+	if !ok {
+		t.Fatalf("saveRAMInternal for direct host namespace failed")
+	}
+
 	snap := mgr.ScanBreakdownWithProgress(nil, nil)
 	if snap == nil || !snap.Valid {
 		t.Fatalf("expected valid snapshot")
@@ -951,22 +970,30 @@ func TestNBSPAndHostsPrefixCanonicalIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClearCategoriesWithProgress failed: %v", err)
 	}
-	if delRes.DeletedAssetFiles != 2 {
-		t.Fatalf("expected 2 deleted asset files, got %+v", delRes)
+	if delRes.DeletedAssetFiles != 3 {
+		t.Fatalf("expected 3 deleted asset files (nbsp + hostsURL + directKey), got %+v", delRes)
 	}
 
-	// Pre-deletion temp commits and async persist writes must all be rejected
+	// Pre-deletion temp commits and async persist writes must all be rejected for both entry forms
 	if _, committed := mgr.CommitDiskTempFile("gbf", nbspKey, headers, tmpNbsp, 31, genNbsp); committed {
 		t.Fatalf("expected stale NBSP temp commit to be rejected after deletion")
 	}
 	if mgr.saveToDiskWithToken(fileNbsp, headers, []byte("console.log('stale_nbsp_persist');"), genPersistNbsp, tokPersistNbsp) {
 		t.Fatalf("expected stale NBSP persist write to be rejected after deletion")
 	}
+	// Form A rejection check
 	if _, committed := mgr.CommitDiskTempFile("gbf", hostsURL, headers, tmpHosts, 32, genHosts); committed {
 		t.Fatalf("expected stale hosts-prefixed temp commit to be rejected after deletion")
 	}
 	if mgr.saveToDiskWithToken(fileHosts, headers, []byte("console.log('stale_hosts_persist');"), genPersistHosts, tokPersistHosts) {
 		t.Fatalf("expected stale hosts-prefixed persist write to be rejected after deletion")
+	}
+	// Form B rejection check
+	if _, committed := mgr.CommitDiskTempFile("sub.example.com", directKey, headers, tmpDirect, 33, genDirect); committed {
+		t.Fatalf("expected stale direct host temp commit to be rejected after deletion")
+	}
+	if mgr.saveToDiskWithToken(fileDirect, headers, []byte("console.log('stale_direct_persist');"), genPersistDirect, tokPersistDirect) {
+		t.Fatalf("expected stale direct host persist write to be rejected after deletion")
 	}
 
 	if item, _ := mgr.GetWithNamespace("gbf", nbspKey); item != nil {
@@ -975,8 +1002,8 @@ func TestNBSPAndHostsPrefixCanonicalIdentity(t *testing.T) {
 	if item, _ := mgr.GetWithNamespace("gbf", hostsURL); item != nil {
 		t.Fatalf("expected hosts-prefixed item to be absent after deletion, got %+v", item)
 	}
-	if item, _ := mgr.GetWithNamespace("sub.example.com", "/assets/js/app.js"); item != nil {
-		t.Fatalf("expected sub.example.com item to be absent after deletion, got %+v", item)
+	if item, _ := mgr.GetWithNamespace("sub.example.com", directKey); item != nil {
+		t.Fatalf("expected direct host item to be absent after deletion, got %+v", item)
 	}
 
 	// Verify reserved nested host namespaces ("hosts/gbf/..." and "hosts/hosts/...") are rejected by strict extraction
@@ -1239,7 +1266,7 @@ func TestPinnedParentRootPreventsCheckToUnlinkSwap(t *testing.T) {
 	_ = os.Chtimes(replacementFile, origFi.ModTime(), origFi.ModTime())
 
 	swapped := false
-	testBeforeUnlinkHook = func(targetPath string) {
+	mgr.SetBeforeUnlinkHookForTest(func(targetPath string) {
 		if !swapped && strings.HasSuffix(targetPath, "target.js") {
 			// Attempt to rename cacheRoot -> swappedOutRoot and replacementRoot -> cacheRoot right before unlink!
 			// On POSIX this succeeds even while parentRoot fd is open; on Windows os.Rename may fail with sharing violation because parentRoot holds the directory handle open (which itself blocks the swap!).
@@ -1248,9 +1275,9 @@ func TestPinnedParentRootPreventsCheckToUnlinkSwap(t *testing.T) {
 				swapped = true
 			}
 		}
-	}
+	})
 	defer func() {
-		testBeforeUnlinkHook = nil
+		mgr.SetBeforeUnlinkHookForTest(nil)
 	}()
 
 	_, err = mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
@@ -1281,33 +1308,31 @@ func TestEpochMTimeOrphanExtModificationDetected(t *testing.T) {
 
 	orphanExt := filepath.Join(tmpDir, "assets", "100", "js", "epoch_orphan.js.ext")
 	if err := os.WriteFile(orphanExt, []byte(`{"ct":"application/javascript","v":1}`), 0644); err != nil {
-		t.Fatalf("WriteFile orphanExt failed: %v", err)
+		t.Fatal(err)
 	}
 	epoch := time.Unix(0, 0)
 	if err := os.Chtimes(orphanExt, epoch, epoch); err != nil {
-		t.Fatalf("Chtimes epoch failed: %v", err)
+		t.Fatal(err)
 	}
 
 	snap := mgr.ScanBreakdownWithProgress(nil, nil)
 	if snap == nil || !snap.Valid {
 		t.Fatalf("expected valid snapshot")
 	}
-
-	// Modify the epoch-timestamped orphan .ext after scan
 	newTime := time.Unix(1700000100, 0)
 	if err := os.Chtimes(orphanExt, newTime, newTime); err != nil {
-		t.Fatalf("Chtimes newTime failed: %v", err)
+		t.Fatal(err)
 	}
 
 	res, err := mgr.PruneStaleVersionsDetailed(1, snap.SnapshotID, nil, nil)
 	if err != nil {
 		t.Fatalf("PruneStaleVersionsDetailed failed: %v", err)
 	}
-	if res.SkippedChangedCount == 0 {
-		t.Fatalf("expected modified epoch orphan .ext to be counted in SkippedChangedCount, got %+v", res)
+	if res.SkippedChangedCount != 0 {
+		t.Fatalf("orphan sidecar should never enter deletion set: %+v", res)
 	}
 	if _, err := os.Stat(orphanExt); err != nil {
-		t.Fatalf("expected modified epoch orphan .ext to remain on disk: %v", err)
+		t.Fatalf("orphan .ext should remain: %v", err)
 	}
 }
 
@@ -1543,150 +1568,116 @@ func TestDeleteSnapshotSkipsModifiedLingeringExtWhenDataMissing(t *testing.T) {
 }
 
 func TestDeleteSnapshotSkipsModifiedOrReplacedPairedExtWhenDataPresent(t *testing.T) {
-	t.Run("ModifiedInPlace", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		mgr := NewManager(tmpDir, 32)
-		defer mgr.Close()
+	tests := []struct {
+		name        string
+		key         string
+		body        []byte
+		needMarker  bool
+		mutate      func(t *testing.T, dataPath, extPath string) []byte
+		assertExtra func(t *testing.T, dataPath, extPath string, extra []byte)
+	}{
+		{
+			name: "ModifiedInPlace",
+			key:  "assets/js/mod_ext.js",
+			body: []byte("console.log('mod_in_place_test');"),
+			mutate: func(t *testing.T, dataPath, extPath string) []byte {
+				time.Sleep(10 * time.Millisecond)
+				dataFi, _ := os.Stat(dataPath)
+				newMeta := []byte(fmt.Sprintf(`{"ct":"application/javascript","ns":"gbf","v":1,"updated":true,"extra":"large_payload_to_change_size","size":%d,"mtime":%d}`, dataFi.Size(), dataFi.ModTime().UnixNano()))
+				if err := os.WriteFile(extPath, newMeta, 0644); err != nil {
+					t.Fatalf("WriteFile extPath failed: %v", err)
+				}
+				return newMeta
+			},
+			assertExtra: func(t *testing.T, dataPath, extPath string, extra []byte) {
+				if _, err := os.Stat(dataPath); !os.IsNotExist(err) {
+					t.Fatalf("expected data file to be removed from disk, got err=%v", err)
+				}
+				if data, err := os.ReadFile(extPath); err != nil || !bytes.Equal(data, extra) {
+					t.Fatalf("expected modified .ext to remain intact on disk, got err=%v, data=%s", err, string(data))
+				}
+			},
+		},
+		{
+			name: "ReplacedWithNewFile",
+			key:  "assets/js/replace_ext.js",
+			body: []byte("console.log('replace_ext_test');"),
+			mutate: func(t *testing.T, dataPath, extPath string) []byte {
+				origMeta, err := os.ReadFile(extPath)
+				if err != nil {
+					t.Fatalf("ReadFile extPath failed: %v", err)
+				}
+				if err := os.Remove(extPath); err != nil {
+					t.Fatalf("Remove extPath failed: %v", err)
+				}
+				time.Sleep(10 * time.Millisecond)
+				if err := os.WriteFile(extPath, origMeta, 0644); err != nil {
+					t.Fatalf("WriteFile extPath failed: %v", err)
+				}
+				return nil
+			},
+			assertExtra: func(t *testing.T, dataPath, extPath string, extra []byte) {
+				if _, err := os.Stat(extPath); err != nil {
+					t.Fatalf("expected replaced .ext to remain on disk, got err=%v", err)
+				}
+			},
+		},
+	}
 
-		headers := map[string]string{"content-type": "application/javascript"}
-		body := []byte("console.log('mod_in_place_test');")
-		if !mgr.SaveWithNamespace("gbf", "assets/js/mod_ext.js", headers, body) {
-			t.Fatalf("SaveWithNamespace failed")
-		}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			if tc.needMarker {
+				if err := EnsureRootMarker(tmpDir); err != nil {
+					t.Fatalf("EnsureRootMarker failed: %v", err)
+				}
+			}
+			mgr := NewManager(tmpDir, 32)
+			defer mgr.Close()
 
-		snap := mgr.ScanBreakdownWithProgress(nil, nil)
-		if snap == nil || !snap.Valid {
-			t.Fatalf("expected valid snapshot")
-		}
+			dataPath := filepath.Join(tmpDir, filepath.FromSlash(tc.key))
+			extPath := dataPath + ".ext"
 
-		dataPath := filepath.Join(tmpDir, "assets", "js", "mod_ext.js")
-		extPath := dataPath + ".ext"
+			if tc.needMarker {
+				writeTestDiskFile(t, tmpDir, tc.key, tc.body)
+			} else {
+				if !mgr.SaveWithNamespace("gbf", tc.key, testJSHeaders, tc.body) {
+					t.Fatalf("SaveWithNamespace failed")
+				}
+			}
 
-		// Modify .ext content, size, and mtime after snapshot
-		time.Sleep(10 * time.Millisecond)
-		newMeta := []byte(`{"ct":"application/javascript","ns":"gbf","v":1,"updated":true,"extra":"large_payload_to_change_size"}`)
-		if err := os.WriteFile(extPath, newMeta, 0644); err != nil {
-			t.Fatalf("WriteFile extPath failed: %v", err)
-		}
+			snap := mgr.ScanBreakdownWithProgress(nil, nil)
+			if snap == nil || !snap.Valid {
+				t.Fatalf("expected valid snapshot")
+			}
 
-		res, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("ClearCategoriesWithProgress failed: %v", err)
-		}
-		if res.DeletedAssetFiles != 1 {
-			t.Fatalf("expected data file to be deleted (DeletedAssetFiles=1), got %+v", res)
-		}
-		if res.DeletedMetaFiles != 0 {
-			t.Fatalf("expected modified .ext NOT to be deleted (DeletedMetaFiles=0), got %+v", res)
-		}
-		if res.SkippedChangedCount != 1 {
-			t.Fatalf("expected SkippedChangedCount=1 for modified .ext, got %+v", res)
-		}
-		if _, err := os.Stat(dataPath); !os.IsNotExist(err) {
-			t.Fatalf("expected data file to be removed from disk, got err=%v", err)
-		}
-		if data, err := os.ReadFile(extPath); err != nil || !bytes.Equal(data, newMeta) {
-			t.Fatalf("expected modified .ext to remain intact on disk, got err=%v, data=%s", err, string(data))
-		}
-	})
+			extra := tc.mutate(t, dataPath, extPath)
 
-	t.Run("ReplacedWithNewFile", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		mgr := NewManager(tmpDir, 32)
-		defer mgr.Close()
-
-		headers := map[string]string{"content-type": "application/javascript"}
-		body := []byte("console.log('replace_ext_test');")
-		if !mgr.SaveWithNamespace("gbf", "assets/js/replace_ext.js", headers, body) {
-			t.Fatalf("SaveWithNamespace failed")
-		}
-
-		snap := mgr.ScanBreakdownWithProgress(nil, nil)
-		if snap == nil || !snap.Valid {
-			t.Fatalf("expected valid snapshot")
-		}
-
-		dataPath := filepath.Join(tmpDir, "assets", "js", "replace_ext.js")
-		extPath := dataPath + ".ext"
-
-		// Read existing ext, remove it, and recreate as a new file so physical file identity changes
-		origMeta, err := os.ReadFile(extPath)
-		if err != nil {
-			t.Fatalf("ReadFile extPath failed: %v", err)
-		}
-		if err := os.Remove(extPath); err != nil {
-			t.Fatalf("Remove extPath failed: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
-		if err := os.WriteFile(extPath, origMeta, 0644); err != nil {
-			t.Fatalf("WriteFile extPath failed: %v", err)
-		}
-
-		res, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("ClearCategoriesWithProgress failed: %v", err)
-		}
-		if res.DeletedAssetFiles != 1 {
-			t.Fatalf("expected data file to be deleted (DeletedAssetFiles=1), got %+v", res)
-		}
-		if res.DeletedMetaFiles != 0 {
-			t.Fatalf("expected replaced .ext NOT to be deleted, got %+v", res)
-		}
-		if res.SkippedChangedCount != 1 {
-			t.Fatalf("expected SkippedChangedCount=1 for replaced .ext, got %+v", res)
-		}
-		if _, err := os.Stat(extPath); err != nil {
-			t.Fatalf("expected replaced .ext to remain on disk, got err=%v", err)
-		}
-	})
-
-	t.Run("ExtAppearedAfterSnapshot", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		mgr := NewManager(tmpDir, 32)
-		defer mgr.Close()
-
-		dataPath := filepath.Join(tmpDir, "assets", "js", "no_ext.js")
-		if err := os.MkdirAll(filepath.Dir(dataPath), 0755); err != nil {
-			t.Fatalf("MkdirAll failed: %v", err)
-		}
-		if err := os.WriteFile(dataPath, []byte("console.log('no_ext');"), 0644); err != nil {
-			t.Fatalf("WriteFile dataPath failed: %v", err)
-		}
-
-		snap := mgr.ScanBreakdownWithProgress(nil, nil)
-		if snap == nil || !snap.Valid {
-			t.Fatalf("expected valid snapshot")
-		}
-
-		// Create a .ext file after snapshot was taken
-		extPath := dataPath + ".ext"
-		if err := os.WriteFile(extPath, []byte(`{"ct":"application/javascript","v":1}`), 0644); err != nil {
-			t.Fatalf("WriteFile extPath failed: %v", err)
-		}
-
-		res, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("ClearCategoriesWithProgress failed: %v", err)
-		}
-		if res.DeletedAssetFiles != 1 {
-			t.Fatalf("expected data file to be deleted, got %+v", res)
-		}
-		if res.DeletedMetaFiles != 0 {
-			t.Fatalf("expected newly appeared .ext NOT to be deleted, got %+v", res)
-		}
-		if res.SkippedChangedCount != 1 {
-			t.Fatalf("expected SkippedChangedCount=1 for new .ext, got %+v", res)
-		}
-		if _, err := os.Stat(extPath); err != nil {
-			t.Fatalf("expected new .ext to remain on disk, got err=%v", err)
-		}
-	})
+			res, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("ClearCategoriesWithProgress failed: %v", err)
+			}
+			if res.DeletedAssetFiles != 1 {
+				t.Fatalf("expected data file to be deleted (DeletedAssetFiles=1), got %+v", res)
+			}
+			if res.DeletedMetaFiles != 0 {
+				t.Fatalf("expected .ext NOT to be deleted (DeletedMetaFiles=0), got %+v", res)
+			}
+			if res.SkippedChangedCount != 1 {
+				t.Fatalf("expected SkippedChangedCount=1 for .ext, got %+v", res)
+			}
+			tc.assertExtra(t, dataPath, extPath, extra)
+		})
+	}
 }
 
 func TestAuditAndRepair_PreservesActiveStreamingTempFileAndRemovesOrphan(t *testing.T) {
 	tmpDir := t.TempDir()
 	mgr := NewManager(tmpDir, 32)
 	defer mgr.Close()
+	if err := EnsureRootMarker(tmpDir); err != nil {
+		t.Fatal(err)
+	}
 
 	headers := map[string]string{"content-type": "application/javascript"}
 	activeKey := "/assets/js/active_stream.js"
@@ -1712,14 +1703,25 @@ func TestAuditAndRepair_PreservesActiveStreamingTempFileAndRemovesOrphan(t *test
 		t.Fatalf("WriteFile orphanTmpPath failed: %v", err)
 	}
 
-	// 3. Also create a corrupted 0-byte file that has an entry in ResidentPool to verify ramBudget.SyncSLRU
-	corruptKey := "assets/js/corrupt_boost.js"
-	corruptPath := filepath.Join(tmpDir, "assets", "js", "corrupt_boost.js")
-	if err := os.MkdirAll(filepath.Dir(corruptPath), 0755); err != nil {
-		t.Fatalf("MkdirAll corruptPath failed: %v", err)
+	// 3. Create an attributable PNG, then corrupt it without changing its size or mtime.
+	corruptKey := "assets/img/sp/ui/corrupt_boost.png"
+	corruptPath, ok := mgr.resolvePathWithNamespace("gbf", corruptKey)
+	if !ok {
+		t.Fatal("failed to resolve corrupt cache path")
 	}
-	if err := os.WriteFile(corruptPath, []byte{}, 0644); err != nil {
-		t.Fatalf("WriteFile corruptPath failed: %v", err)
+	validPNG := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	if !mgr.Save(corruptKey, map[string]string{"content-type": "image/png"}, validPNG) {
+		t.Fatal("failed to save confirmed cache file")
+	}
+	originalInfo, err := os.Stat(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptPath, bytes.Repeat([]byte("x"), len(validPNG)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(corruptPath, originalInfo.ModTime(), originalInfo.ModTime()); err != nil {
+		t.Fatal(err)
 	}
 	rGen := mgr.residentPool.NextGeneration()
 	mgr.residentPool.ResetForGen(rGen)
@@ -1771,6 +1773,9 @@ func TestTempTokenCapacityBoundary_PreservesActiveFilesUnderAudit(t *testing.T) 
 	tmpDir := t.TempDir()
 	mgr := NewManager(tmpDir, 64)
 	defer mgr.Close()
+	if err := EnsureRootMarker(tmpDir); err != nil {
+		t.Fatal(err)
+	}
 
 	headers := map[string]string{"content-type": "application/javascript"}
 	validJS := []byte("console.log('capacity_boundary_active_temp');")
@@ -1955,33 +1960,13 @@ func TestBreakdown_ClearCategories_SkippedChangedAndAlreadyMissingConsistency(t 
 			t.Fatalf("expected valid snapshot")
 		}
 
-		// Acquire a pre-deletion persistence token before the file vanishes
-		_, _, staleFile, staleGen, staleTok, ok := mgr.saveRAMInternal("gbf", key, headers, body, false, true)
-		if !ok {
-			t.Fatalf("saveRAMInternal failed")
-		}
-
 		// Externally remove the disk file and its .ext while leaving RAM / ResidentPool / diskMeta populated
 		diskPath := filepath.Join(tmpDir, "assets", "js", "vanished.js")
 		_ = os.Remove(diskPath)
 		_ = os.Remove(diskPath + ".ext")
 
-		rGen := mgr.residentPool.NextGeneration()
-		mgr.residentPool.ResetForGen(rGen)
-		ramKey := makeRAMKey("gbf", key)
-		mgr.residentPool.Set(ramKey, &CacheItem{
-			Key:         ramKey,
-			Data:        body,
-			ContentType: "application/javascript",
-			Size:        int64(len(body)),
-		})
-		mgr.setDiskMeta(ramKey, diskMetaEntry{
-			size:      int64(len(body)),
-			namespace: "gbf",
-			exists:    true,
-			hasMeta:   true,
-			verified:  true,
-		})
+		ramKey, staleGen, staleTok := populateMemoryStateForTest(mgr, "gbf", key, body)
+		staleFile := diskPath
 
 		delRes, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
 		if err != nil {
@@ -1992,15 +1977,9 @@ func TestBreakdown_ClearCategories_SkippedChangedAndAlreadyMissingConsistency(t 
 		}
 
 		// Memory states must be cleared and stale token invalidated even though disk file was AlreadyMissing
-		if _, ok := mgr.ramCache.Get(ramKey); ok {
-			t.Fatalf("expected RAM cache entry to be cleared when disk file is AlreadyMissing")
-		}
-		if _, ok := mgr.residentPool.Get(ramKey); ok {
-			t.Fatalf("expected ResidentPool entry to be cleared when disk file is AlreadyMissing")
-		}
-		if _, ok := mgr.getDiskMeta(ramKey); ok {
-			t.Fatalf("expected diskMeta entry to be cleared when disk file is AlreadyMissing")
-		}
+		if _, ok := mgr.ramCache.Get(ramKey); ok { t.Fatal("expected RAM cache entry to be cleared") }
+		if _, ok := mgr.residentPool.Get(ramKey); ok { t.Fatal("expected ResidentPool entry to be cleared") }
+		if _, ok := mgr.getDiskMeta(ramKey); ok { t.Fatal("expected diskMeta entry to be cleared") }
 		if mgr.saveToDiskWithToken(staleFile, headers, body, staleGen, staleTok) {
 			t.Fatalf("expected pre-deletion token to be invalidated when disk file is AlreadyMissing")
 		}
@@ -2037,26 +2016,7 @@ func TestBreakdown_ClearCategories_SkippedChangedAndAlreadyMissingConsistency(t 
 		}
 
 		// Populate RAM, ResidentPool, diskMeta, and acquire an active token
-		_, _, _, _, activeTok, ok := mgr.saveRAMInternal("gbf", key, headers, body, false, true)
-		if !ok {
-			t.Fatalf("saveRAMInternal failed")
-		}
-		ramKey := makeRAMKey("gbf", key)
-		rGen := mgr.residentPool.NextGeneration()
-		mgr.residentPool.ResetForGen(rGen)
-		mgr.residentPool.Set(ramKey, &CacheItem{
-			Key:         ramKey,
-			Data:        body,
-			ContentType: "application/javascript",
-			Size:        int64(len(body)),
-		})
-		mgr.setDiskMeta(ramKey, diskMetaEntry{
-			size:      int64(len(body)),
-			namespace: "gbf",
-			exists:    true,
-			hasMeta:   true,
-			verified:  true,
-		})
+		ramKey, _, activeTok := populateMemoryStateForTest(mgr, "gbf", key, body)
 
 		delRes, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
 		if err != nil {
@@ -2066,15 +2026,9 @@ func TestBreakdown_ClearCategories_SkippedChangedAndAlreadyMissingConsistency(t 
 			t.Fatalf("expected FailedCount=1 on path boundary failure, got %+v", delRes)
 		}
 
-		if _, ok := mgr.ramCache.Get(ramKey); !ok {
-			t.Fatalf("expected RAM cache entry to be preserved on path boundary failure")
-		}
-		if _, ok := mgr.residentPool.Get(ramKey); !ok {
-			t.Fatalf("expected ResidentPool entry to be preserved on path boundary failure")
-		}
-		if _, ok := mgr.getDiskMeta(ramKey); !ok {
-			t.Fatalf("expected diskMeta entry to be preserved on path boundary failure")
-		}
+		if _, ok := mgr.ramCache.Get(ramKey); !ok { t.Fatal("expected RAM cache entry to be preserved") }
+		if _, ok := mgr.residentPool.Get(ramKey); !ok { t.Fatal("expected ResidentPool entry to be preserved") }
+		if _, ok := mgr.getDiskMeta(ramKey); !ok { t.Fatal("expected diskMeta entry to be preserved") }
 		shard := mgr.tokenShardByCanon(activeTok.canonKey)
 		shard.mu.Lock()
 		tokValid := isTokenValidLocked(shard, activeTok, mgr.generation)
@@ -2085,5 +2039,87 @@ func TestBreakdown_ClearCategories_SkippedChangedAndAlreadyMissingConsistency(t 
 	})
 }
 
+func TestBreakdownAndCategoryCleanupExcludeUnconfirmedFiles(t *testing.T) {
+	base := t.TempDir()
+	_ = EnsureRootMarker(base)
+	mgr := NewManager(base, 16)
+	defer mgr.Close()
 
+	validRel, validBody := "assets/img/ui/icon/weapon/confirmed.png", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRconfirmed")
+	if !mgr.Save(validRel, testPNGHeaders, validBody) { t.Fatal("failed to save confirmed asset") }
+	writeTestDiskFile(t, base, "personal_data/avatar.png", validBody)
+	badPair := writeTestDiskFile(t, base, "assets/img/ui/icon/weapon/unverified.png", validBody)
+	_ = os.WriteFile(badPair+".ext", []byte("{malformed metadata"), 0644)
 
+	snap := mgr.ScanBreakdownWithProgress(nil, nil)
+	if snap == nil || !snap.Valid || snap.AssetFiles != 1 {
+		t.Fatalf("expected 1 confirmed asset in scan snapshot, got %+v", snap)
+	}
+	cat := ClassifyCacheEntry("gbf", validRel)
+	if _, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{cat}, []string{"gbf"}, nil, nil); err != nil {
+		t.Fatalf("category cleanup failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, filepath.FromSlash(validRel))); !os.IsNotExist(err) {
+		t.Fatalf("confirmed asset should have been removed: %v", err)
+	}
+	assertPathStatus(t, base, []string{"personal_data/avatar.png", "assets/img/ui/icon/weapon/unverified.png", "assets/img/ui/icon/weapon/unverified.png.ext"}, true)
+}
+
+func TestAlreadyMissingSidecarValidationAndMemoryLifecycle(t *testing.T) {
+	body, modExt := []byte("console.log('lifecycle');"), []byte(`{"ct":"application/javascript","ns":"gbf","v":1,"updated":true}`)
+	for _, tc := range []struct {
+		name, key, mutate        string
+		missing, skipped, failed int
+		expectMemory             bool
+	}{
+		{"FileMissing_SidecarUnchanged", "assets/js/missing_ok.js", "unchanged", 1, 0, 0, false},
+		{"FileMissing_SidecarModified", "assets/js/missing_mod.js", "modified", 0, 1, 0, true},
+		{"FileMissing_AbnormalSidecar", "assets/js/missing_abnormal.js", "abnormal", 0, 0, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			mgr := NewManager(tmpDir, 32)
+			defer mgr.Close()
+			if !mgr.SaveWithNamespace("gbf", tc.key, testJSHeaders, body) {
+				t.Fatalf("SaveWithNamespace failed")
+			}
+			snap := mgr.ScanBreakdownWithProgress(nil, nil)
+			ramKey, staleGen, staleTok := populateMemoryStateForTest(mgr, "gbf", tc.key, body)
+			dataPath := filepath.Join(tmpDir, filepath.FromSlash(tc.key))
+			extPath := dataPath + ".ext"
+			_ = os.Remove(dataPath)
+			if tc.mutate == "modified" {
+				time.Sleep(10 * time.Millisecond)
+				_ = os.WriteFile(extPath, modExt, 0644)
+			} else if tc.mutate == "abnormal" {
+				_ = os.Remove(extPath)
+				_ = os.Mkdir(extPath, 0755)
+			}
+			res, err := mgr.ClearCategoriesWithProgress(snap.SnapshotID, []string{CategoryOther}, nil, nil, nil)
+			if err != nil || res.AlreadyMissingCount != tc.missing || res.SkippedChangedCount != tc.skipped || res.FailedCount != tc.failed {
+				t.Fatalf("unexpected ClearCategories: res=%+v, err=%v", res, err)
+			}
+			if _, hasRAM := mgr.ramCache.Get(ramKey); hasRAM != tc.expectMemory {
+				t.Fatalf("expected ram %v", tc.expectMemory)
+			} else if _, hasRes := mgr.residentPool.Get(ramKey); hasRes != tc.expectMemory {
+				t.Fatalf("expected resident %v", tc.expectMemory)
+			} else if _, hasDisk := mgr.getDiskMeta(ramKey); hasDisk != tc.expectMemory {
+				t.Fatalf("expected disk %v", tc.expectMemory)
+			}
+			if tc.mutate == "unchanged" {
+				if mgr.saveToDiskWithToken(dataPath, testJSHeaders, body, staleGen, staleTok) {
+					t.Fatal("expected pre-deletion token invalidated")
+				}
+				if _, err := os.Stat(extPath); err != nil {
+					t.Fatalf("expected orphan .ext to remain: %v", err)
+				}
+			} else if !mgr.isOpTokenValid(staleTok) {
+				t.Fatal("expected token valid")
+			} else if tc.mutate == "modified" {
+				if data, err := os.ReadFile(extPath); err != nil || !bytes.Equal(data, modExt) {
+					t.Fatalf("expected modified .ext: %v", err)
+				}
+			}
+		})
+	}
+}

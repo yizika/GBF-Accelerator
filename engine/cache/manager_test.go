@@ -110,17 +110,28 @@ func TestCacheManager(t *testing.T) {
 		t.Errorf("genuine gzip data must retain Content-Encoding: gzip, got %q", itemGz.ContentEncoding)
 	}
 
-	// 7. Audit and repair cleans corrupted files
-	corruptFile := filepath.Join(tempDir, "assets", "corrupt.png")
-	_ = os.WriteFile(corruptFile, []byte("garbage_not_png"), 0644)
-	_ = os.WriteFile(corruptFile+".ext", []byte("{}"), 0644)
-
+	// 7. Audit repairs a corrupted asset only when its paired metadata proves ownership.
+	corruptRel := "assets/img/sp/ui/icon/weapon/w_1040001.png"
+	if !mgr.Save(corruptRel, map[string]string{"content-type": "image/png"}, validPng) {
+		t.Fatal("save audit fixture failed")
+	}
+	corruptFile := filepath.Join(tempDir, filepath.FromSlash(corruptRel))
+	fi, err := os.Stat(corruptFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptFile, bytes.Repeat([]byte("x"), len(validPng)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(corruptFile, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	auditRes := mgr.AuditAndRepair()
-	if auditRes["corrupted"].(int) < 1 {
-		t.Errorf("expected at least 1 corrupted file cleaned, got %v", auditRes)
+	if auditRes["ok"] != true || auditRes["corrupted"].(int) < 1 {
+		t.Errorf("expected confirmed corrupt file to be repaired, got %v", auditRes)
 	}
 	if _, err := os.Stat(corruptFile); !os.IsNotExist(err) {
-		t.Error("corrupted file should have been deleted by audit")
+		t.Error("confirmed corrupt cache file should be removed")
 	}
 }
 
@@ -398,13 +409,13 @@ func TestPruneStaleVersionsHosts(t *testing.T) {
 
 	// Create 5 versions in base assets
 	for v := 101; v <= 105; v++ {
-		p := fmt.Sprintf("assets/%d/img.png", v)
+		p := fmt.Sprintf("assets/%d/img/sp/img.png", v)
 		mgr.Save(p, map[string]string{"content-type": "image/png"}, pngData)
 	}
 
 	// Create 5 versions in hosts/prd-game-a.akamaized.net/assets
 	for v := 201; v <= 205; v++ {
-		p := fmt.Sprintf("assets/%d/img.png", v)
+		p := fmt.Sprintf("assets/%d/img/sp/img.png", v)
 		mgr.SaveWithNamespace("prd-game-a.akamaized.net", p, map[string]string{"content-type": "image/png"}, pngData)
 	}
 
@@ -420,17 +431,17 @@ func TestPruneStaleVersionsHosts(t *testing.T) {
 	}
 
 	// Verify latest versions still exist: 104, 105 in base, 204, 205 in hosts
-	if _, err := os.Stat(filepath.Join(tempDir, "assets", "105", "img.png")); err != nil {
+	if _, err := os.Stat(filepath.Join(tempDir, "assets", "105", "img", "sp", "img.png")); err != nil {
 		t.Error("expected version 105 to be kept in base")
 	}
-	if _, err := os.Stat(filepath.Join(tempDir, "hosts", "prd-game-a.akamaized.net", "assets", "205", "img.png")); err != nil {
+	if _, err := os.Stat(filepath.Join(tempDir, "hosts", "prd-game-a.akamaized.net", "assets", "205", "img", "sp", "img.png")); err != nil {
 		t.Error("expected version 205 to be kept in hosts")
 	}
 	// Verify stale versions deleted
-	if _, err := os.Stat(filepath.Join(tempDir, "assets", "101", "img.png")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tempDir, "assets", "101", "img", "sp", "img.png")); !os.IsNotExist(err) {
 		t.Error("expected version 101 to be deleted from base")
 	}
-	if _, err := os.Stat(filepath.Join(tempDir, "hosts", "prd-game-a.akamaized.net", "assets", "201", "img.png")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tempDir, "hosts", "prd-game-a.akamaized.net", "assets", "201", "img", "sp", "img.png")); !os.IsNotExist(err) {
 		t.Error("expected version 201 to be deleted from hosts")
 	}
 }
@@ -439,51 +450,60 @@ func TestAuditAndSlimProgress(t *testing.T) {
 	tempDir := t.TempDir()
 	mgr := NewManager(tempDir, 16)
 	defer mgr.Close()
-
-	// 1. Setup sample files: 1 good png, 1 0-byte file, 1 corrupt file
 	goodPng := []byte("\x89PNG\r\n\x1a\nprogress_test")
-	mgr.Save("assets/test/good.png", map[string]string{"content-type": "image/png"}, goodPng)
-	_ = os.WriteFile(filepath.Join(tempDir, "assets", "test", "zero.png"), []byte{}, 0644)
-	_ = os.WriteFile(filepath.Join(tempDir, "assets", "test", "corrupt.png"), []byte("504 Gateway Timeout"), 0644)
-
+	if !mgr.Save("assets/img/sp/ui/good.png", map[string]string{"content-type": "image/png"}, goodPng) {
+		t.Fatal("save good asset failed")
+	}
+	zeroPath := filepath.Join(tempDir, "assets", "img", "sp", "ui", "zero.png")
+	if err := os.WriteFile(zeroPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	corruptRel := "assets/img/sp/ui/corrupt.png"
+	if !mgr.Save(corruptRel, map[string]string{"content-type": "image/png"}, goodPng) {
+		t.Fatal("save corrupt fixture failed")
+	}
+	corruptPath := filepath.Join(tempDir, filepath.FromSlash(corruptRel))
+	originalInfo, err := os.Stat(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptPath, bytes.Repeat([]byte("x"), len(goodPng)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(corruptPath, originalInfo.ModTime(), originalInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	var auditCallbacks []AuditProgress
-	res := mgr.AuditAndRepairWithProgress(func(p AuditProgress) {
-		auditCallbacks = append(auditCallbacks, p)
-	}, nil)
-
-	if res["corrupted"].(int) != 2 {
-		t.Errorf("expected 2 corrupted files detected, got %v", res["corrupted"])
+	res := mgr.AuditAndRepairWithProgress(func(p AuditProgress) { auditCallbacks = append(auditCallbacks, p) }, nil)
+	if res["ok"] != true || res["corrupted"].(int) != 1 {
+		t.Errorf("expected one confirmed corrupt file to be repaired, got %v", res)
+	}
+	if _, err := os.Stat(zeroPath); err != nil {
+		t.Errorf("unconfirmed zero-byte file must be preserved: %v", err)
 	}
 	if len(auditCallbacks) == 0 || !auditCallbacks[len(auditCallbacks)-1].Done {
-		t.Errorf("expected final audit callback with Done=true")
+		t.Error("expected final audit callback with Done=true")
 	}
-
-	// Test cancellation in audit
 	cancelCh := make(chan struct{})
-	close(cancelCh) // already cancelled
-	resCancel := mgr.AuditAndRepairWithProgress(nil, cancelCh)
-	if resCancel == nil {
-		t.Fatalf("expected non-nil result on cancelled audit")
+	close(cancelCh)
+	if resCancel := mgr.AuditAndRepairWithProgress(nil, cancelCh); resCancel == nil {
+		t.Fatal("expected non-nil result on cancelled audit")
 	}
-
-	// 2. Test slim progress
 	for v := 1; v <= 5; v++ {
-		mgr.Save(fmt.Sprintf("assets/%d/test.png", v), map[string]string{"content-type": "image/png"}, goodPng)
+		if !mgr.Save(fmt.Sprintf("assets/%d/js/test.js", v), map[string]string{"content-type": "application/javascript"}, []byte("console.log('version');")) {
+			t.Fatalf("save version %d failed", v)
+		}
 	}
-
 	var slimCallbacks []SlimProgress
-	delDirs, delFiles, _ := mgr.PruneStaleVersionsWithProgress(2, func(p SlimProgress) {
-		slimCallbacks = append(slimCallbacks, p)
-	}, nil)
-
+	delDirs, delFiles, _ := mgr.PruneStaleVersionsWithProgress(2, func(p SlimProgress) { slimCallbacks = append(slimCallbacks, p) }, nil)
 	if delDirs != 3 {
 		t.Errorf("expected 3 deleted dirs, got %d", delDirs)
 	}
-	if delFiles != 6 { // 3 png + 3 .ext
+	if delFiles != 6 {
 		t.Errorf("expected 6 deleted files, got %d", delFiles)
 	}
 	if len(slimCallbacks) == 0 || !slimCallbacks[len(slimCallbacks)-1].Done {
-		t.Errorf("expected final slim callback with Done=true")
+		t.Error("expected final slim callback with Done=true")
 	}
 }
 
@@ -492,57 +512,16 @@ func TestResolveDiskFileOwner(t *testing.T) {
 
 	// 1. Static path test cases (no .ext file on disk)
 	cases := []struct {
-		name        string
-		path        string
-		expectedNS  string
-		expectedKey string
-		expectedRAM string
-		expectedOK  bool
+		name, path, expectedNS, expectedKey, expectedRAM string
+		expectedOK                                       bool
 	}{
-		{
-			name:        "standard GBF asset",
-			path:        filepath.Join(tempBase, "assets", "sound.mp3"),
-			expectedNS:  "gbf",
-			expectedKey: "assets/sound.mp3",
-			expectedRAM: "assets/sound.mp3",
-			expectedOK:  true,
-		},
-		{
-			name:        "external host asset",
-			path:        filepath.Join(tempBase, "hosts", "prd-game-a.example.com", "assets", "img.png"),
-			expectedNS:  "prd-game-a.example.com",
-			expectedKey: "assets/img.png",
-			expectedRAM: "prd-game-a.example.com\x00assets/img.png",
-			expectedOK:  true,
-		},
-		{
-			name:       "incomplete host path rejected",
-			path:       filepath.Join(tempBase, "hosts", "short"),
-			expectedOK: false,
-		},
-		{
-			name:       "path traversal outside base rejected",
-			path:       filepath.Join(tempBase, "..", "outside.png"),
-			expectedOK: false,
-		},
-		{
-			name:       "deep relative traversal rejected",
-			path:       filepath.Join(tempBase, "assets", "..", "..", "outside.png"),
-			expectedOK: false,
-		},
-		{
-			name:        "namespace with port sanitized",
-			path:        filepath.Join(tempBase, "hosts", "myhost.com_8080", "assets", "data.bin"),
-			expectedNS:  "myhost.com_8080",
-			expectedKey: "assets/data.bin",
-			expectedRAM: "myhost.com_8080\x00assets/data.bin",
-			expectedOK:  true,
-		},
-		{
-			name:       "base path itself rejected",
-			path:       tempBase,
-			expectedOK: false,
-		},
+		{name: "standard GBF asset", path: filepath.Join(tempBase, "assets", "sound.mp3"), expectedNS: "gbf", expectedKey: "assets/sound.mp3", expectedRAM: "assets/sound.mp3", expectedOK: true},
+		{name: "external host asset", path: filepath.Join(tempBase, "hosts", "prd-game-a.example.com", "assets", "img.png"), expectedNS: "prd-game-a.example.com", expectedKey: "assets/img.png", expectedRAM: "prd-game-a.example.com\x00assets/img.png", expectedOK: true},
+		{name: "incomplete host path rejected", path: filepath.Join(tempBase, "hosts", "short"), expectedOK: false},
+		{name: "path traversal outside base rejected", path: filepath.Join(tempBase, "..", "outside.png"), expectedOK: false},
+		{name: "deep relative traversal rejected", path: filepath.Join(tempBase, "assets", "..", "..", "outside.png"), expectedOK: false},
+		{name: "namespace with port sanitized", path: filepath.Join(tempBase, "hosts", "myhost.com_8080", "assets", "data.bin"), expectedNS: "myhost.com_8080", expectedKey: "assets/data.bin", expectedRAM: "myhost.com_8080\x00assets/data.bin", expectedOK: true},
+		{name: "base path itself rejected", path: tempBase, expectedOK: false},
 	}
 
 	for _, tc := range cases {
@@ -555,118 +534,56 @@ func TestResolveDiskFileOwner(t *testing.T) {
 			if !tc.expectedOK {
 				return
 			}
-			if ns != tc.expectedNS {
-				t.Errorf("path %q: expected ns=%q, got %q", tc.path, tc.expectedNS, ns)
-			}
-			if cleanKey != tc.expectedKey {
-				t.Errorf("path %q: expected cleanKey=%q, got %q", tc.path, tc.expectedKey, cleanKey)
-			}
-			if ramKey != tc.expectedRAM {
-				t.Errorf("path %q: expected ramKey=%q, got %q", tc.path, tc.expectedRAM, ramKey)
+			if ns != tc.expectedNS || cleanKey != tc.expectedKey || ramKey != tc.expectedRAM {
+				t.Errorf("path %q: got (%q, %q, %q), want (%q, %q, %q)", tc.path, ns, cleanKey, ramKey, tc.expectedNS, tc.expectedKey, tc.expectedRAM)
 			}
 		})
 	}
 
+	writeExtAsset := func(subDir, file, extData string) string {
+		p := filepath.Join(tempBase, filepath.FromSlash(subDir), file)
+		_ = os.MkdirAll(filepath.Dir(p), 0755)
+		_ = os.WriteFile(p, []byte("data"), 0644)
+		_ = os.WriteFile(p+".ext", []byte(extData), 0644)
+		return p
+	}
+
 	// 2. Metadata (.ext file) behavior
 	t.Run("ext file overrides namespace to gbf", func(t *testing.T) {
-		assetPath := filepath.Join(tempBase, "hosts", "prd-game-a.example.com", "assets", "gbf_override.png")
-		if err := os.MkdirAll(filepath.Dir(assetPath), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath, []byte("data"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath+".ext", []byte(`{"v":1,"ns":"gbf"}`), 0644); err != nil {
-			t.Fatal(err)
-		}
-
+		assetPath := writeExtAsset("hosts/prd-game-a.example.com/assets", "gbf_override.png", `{"v":1,"ns":"gbf"}`)
 		ns, cleanKey, ramKey, ok := resolveDiskFileOwner(tempBase, assetPath)
-		if !ok {
-			t.Fatalf("expected ok=true, got false")
-		}
-		if ns != "gbf" {
-			t.Errorf("expected ns='gbf', got %q", ns)
+		if !ok || ns != "gbf" {
+			t.Fatalf("expected ok=true ns='gbf', got ok=%v ns=%q", ok, ns)
 		}
 		expectedKey := "hosts/prd-game-a.example.com/assets/gbf_override.png"
-		if cleanKey != expectedKey {
-			t.Errorf("expected cleanKey=%q, got %q", expectedKey, cleanKey)
-		}
-		if ramKey != expectedKey {
-			t.Errorf("expected ramKey=%q, got %q", expectedKey, ramKey)
+		if cleanKey != expectedKey || ramKey != expectedKey {
+			t.Errorf("expected %q, got cleanKey=%q ramKey=%q", expectedKey, cleanKey, ramKey)
 		}
 	})
 
 	t.Run("ext file overrides namespace to custom host", func(t *testing.T) {
-		assetPath := filepath.Join(tempBase, "hosts", "alias.example.com", "assets", "custom_override.png")
-		if err := os.MkdirAll(filepath.Dir(assetPath), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath, []byte("data"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath+".ext", []byte(`{"v":1,"ns":"canonical.example.com"}`), 0644); err != nil {
-			t.Fatal(err)
-		}
-
+		assetPath := writeExtAsset("hosts/alias.example.com/assets", "custom_override.png", `{"v":1,"ns":"canonical.example.com"}`)
 		ns, cleanKey, ramKey, ok := resolveDiskFileOwner(tempBase, assetPath)
-		if !ok {
-			t.Fatalf("expected ok=true, got false")
+		if !ok || ns != "canonical.example.com" {
+			t.Fatalf("expected ok=true, got ok=%v ns=%q", ok, ns)
 		}
-		if ns != "canonical.example.com" {
-			t.Errorf("expected ns='canonical.example.com', got %q", ns)
-		}
-		if cleanKey != "assets/custom_override.png" {
-			t.Errorf("expected cleanKey='assets/custom_override.png', got %q", cleanKey)
-		}
-		expectedRAM := "canonical.example.com\x00assets/custom_override.png"
-		if ramKey != expectedRAM {
-			t.Errorf("expected ramKey=%q, got %q", expectedRAM, ramKey)
+		if cleanKey != "assets/custom_override.png" || ramKey != "canonical.example.com\x00assets/custom_override.png" {
+			t.Errorf("unexpected cleanKey=%q ramKey=%q", cleanKey, ramKey)
 		}
 	})
 
 	t.Run("ext file with forbidden hosts namespace rejected", func(t *testing.T) {
-		assetPath := filepath.Join(tempBase, "hosts", "alias.example.com", "assets", "forbidden_ns.png")
-		if err := os.MkdirAll(filepath.Dir(assetPath), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath, []byte("data"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath+".ext", []byte(`{"v":1,"ns":"hosts"}`), 0644); err != nil {
-			t.Fatal(err)
-		}
-
-		_, _, _, ok := resolveDiskFileOwner(tempBase, assetPath)
-		if ok {
+		assetPath := writeExtAsset("hosts/alias.example.com/assets", "forbidden_ns.png", `{"v":1,"ns":"hosts"}`)
+		if _, _, _, ok := resolveDiskFileOwner(tempBase, assetPath); ok {
 			t.Errorf("expected ok=false for ext file with ns='hosts', got true")
 		}
 	})
 
 	t.Run("ext file corrupted falls back to directory namespace", func(t *testing.T) {
-		assetPath := filepath.Join(tempBase, "hosts", "prd-game-a.example.com", "assets", "corrupted.png")
-		if err := os.MkdirAll(filepath.Dir(assetPath), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath, []byte("data"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(assetPath+".ext", []byte(`invalid json`), 0644); err != nil {
-			t.Fatal(err)
-		}
-
+		assetPath := writeExtAsset("hosts/prd-game-a.example.com/assets", "corrupted.png", `invalid json`)
 		ns, cleanKey, ramKey, ok := resolveDiskFileOwner(tempBase, assetPath)
-		if !ok {
-			t.Fatalf("expected ok=true, got false")
-		}
-		if ns != "prd-game-a.example.com" {
-			t.Errorf("expected ns='prd-game-a.example.com', got %q", ns)
-		}
-		if cleanKey != "assets/corrupted.png" {
-			t.Errorf("expected cleanKey='assets/corrupted.png', got %q", cleanKey)
-		}
-		expectedRAM := "prd-game-a.example.com\x00assets/corrupted.png"
-		if ramKey != expectedRAM {
-			t.Errorf("expected ramKey=%q, got %q", expectedRAM, ramKey)
+		if !ok || ns != "prd-game-a.example.com" || cleanKey != "assets/corrupted.png" || ramKey != "prd-game-a.example.com\x00assets/corrupted.png" {
+			t.Fatalf("unexpected result: ok=%v ns=%q cleanKey=%q ramKey=%q", ok, ns, cleanKey, ramKey)
 		}
 	})
 
@@ -695,64 +612,48 @@ func TestAuditAndRepairRAMCachePurge(t *testing.T) {
 	tempDir := t.TempDir()
 	mgr := NewManager(tempDir, 16)
 	defer mgr.Close()
-
-	// 1. Regular asset: corrupted HTML error page saved as .png
 	badContent := []byte("<html>502 Bad Gateway</html>")
-	gbfFile := filepath.Join(tempDir, "assets", "bad_gbf.png")
-	if err := os.MkdirAll(filepath.Dir(gbfFile), 0755); err != nil {
-		t.Fatal(err)
+	goodPNG := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"), bytes.Repeat([]byte("P"), len(badContent)-16)...)
+	corruptSavedAsset := func(ns, key, ramKey string) string {
+		t.Helper()
+		if !mgr.SaveWithNamespace(ns, key, map[string]string{"content-type": "image/png"}, goodPNG) {
+			t.Fatalf("save %s/%s failed", ns, key)
+		}
+		path, ok := mgr.resolvePathWithNamespace(ns, key)
+		if !ok {
+			t.Fatalf("resolve %s/%s failed", ns, key)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, badContent, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, fi.ModTime(), fi.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		mgr.ramCache.Set(ramKey, &CacheItem{Data: badContent, ContentType: "image/png"})
+		return path
 	}
-	_ = os.WriteFile(gbfFile, badContent, 0644)
-	_ = os.WriteFile(gbfFile+".ext", []byte("{}"), 0644)
-	mgr.ramCache.Set("assets/bad_gbf.png", &CacheItem{Data: badContent, ContentType: "image/png"})
-	if !mgr.ramCache.Contains("assets/bad_gbf.png") {
-		t.Fatalf("failed to prime RAM cache for gbfKey")
-	}
-
-	// 2. Namespaced asset: corrupted in hosts/
+	gbfKey := "assets/img/sp/ui/bad_gbf.png"
+	gbfRAMKey := makeRAMKey("gbf", gbfKey)
+	gbfFile := corruptSavedAsset("gbf", gbfKey, gbfRAMKey)
 	hostNS := "prd-game-a.akamaized.net"
-	hostKey := "assets/bad_host.png"
-	hostFile := filepath.Join(tempDir, "hosts", hostNS, filepath.FromSlash(hostKey))
-	if err := os.MkdirAll(filepath.Dir(hostFile), 0755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(hostFile, badContent, 0644)
-	_ = os.WriteFile(hostFile+".ext", []byte("{}"), 0644)
-	hostRAMKey := hostNS + "/" + hostKey
-	mgr.ramCache.Set(hostRAMKey, &CacheItem{Data: badContent, ContentType: "image/png"})
-	if !mgr.ramCache.Contains(hostRAMKey) {
-		t.Fatalf("failed to prime RAM cache for hostKey")
-	}
-
-	// 3. Tampered set-error-handler.js
-	tamperedContent := []byte("window.onerror=function(t,a){void 0}; console.log('error handler');")
-	jsKey := "js/set-error-handler.js"
-	jsFile := filepath.Join(tempDir, filepath.FromSlash(jsKey))
-	if err := os.MkdirAll(filepath.Dir(jsFile), 0755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(jsFile, tamperedContent, 0644)
-	_ = os.WriteFile(jsFile+".ext", []byte("{}"), 0644)
-	mgr.ramCache.Set(jsKey, &CacheItem{Data: tamperedContent, ContentType: "application/javascript"})
-	if !mgr.ramCache.Contains(jsKey) {
-		t.Fatalf("failed to prime RAM cache for jsKey")
-	}
-
-	// Run audit and repair
+	hostKey := "assets/img/sp/ui/bad_host.png"
+	hostRAMKey := makeRAMKey(hostNS, hostKey)
+	hostFile := corruptSavedAsset(hostNS, hostKey, hostRAMKey)
 	res := mgr.AuditAndRepair()
-	if res["corrupted"].(int) < 3 {
-		t.Errorf("expected at least 3 corrupted items, got %v", res["corrupted"])
+	if res["ok"] != true || res["corrupted"].(int) != 2 {
+		t.Errorf("expected two confirmed corrupt assets to be repaired, got %v", res)
 	}
-
-	// Verify RAM cache has been properly purged for ALL of them
-	if mgr.ramCache.Contains("assets/bad_gbf.png") {
-		t.Errorf("assets/bad_gbf.png should have been deleted from RAM cache")
-	}
-	if mgr.ramCache.Contains(hostRAMKey) {
-		t.Errorf("%s should have been deleted from RAM cache", hostRAMKey)
-	}
-	if mgr.ramCache.Contains(jsKey) {
-		t.Errorf("%s should have been deleted from RAM cache after quarantine", jsKey)
+	for key, path := range map[string]string{gbfRAMKey: gbfFile, hostRAMKey: hostFile} {
+		if mgr.ramCache.Contains(key) {
+			t.Errorf("%s should have been removed from RAM cache", key)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s should have been removed, stat err=%v", path, err)
+		}
 	}
 }
 
@@ -761,14 +662,12 @@ func TestAuditAndRepairSkipsQuarantinedFiles(t *testing.T) {
 	mgr := NewManager(tempDir, 16)
 	defer mgr.Close()
 
-	// 1. Create a legitimate cached file with valid PNG magic bytes
+	// 1. Create a legitimate cache-owned file with verified metadata.
 	goodContent := append([]byte("\x89PNG\r\n\x1a\n"), []byte("legitimate image data")...)
-	goodFile := filepath.Join(tempDir, "assets", "good.png")
-	if err := os.MkdirAll(filepath.Dir(goodFile), 0755); err != nil {
-		t.Fatal(err)
+	goodRel := "assets/img/sp/ui/good.png"
+	if !mgr.Save(goodRel, map[string]string{"content-type": "image/png"}, goodContent) {
+		t.Fatal("save legitimate cache fixture failed")
 	}
-	_ = os.WriteFile(goodFile, goodContent, 0644)
-	_ = os.WriteFile(goodFile+".ext", []byte("{}"), 0644)
 
 	// 2. Create a quarantined backup file on disk
 	quarantineFile := filepath.Join(tempDir, "assets", "bad.js.quarantine.1234567")
@@ -1105,7 +1004,35 @@ func TestMaxRAMItemSize(t *testing.T) {
 	}
 }
 
+func TestClearAllRefusesProtectedCacheRootBeforeClearingRAM(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("home directory unavailable")
+	}
+	mgr := NewManager(t.TempDir(), 16)
+	defer mgr.Close()
+	mgr.SetCacheBase(filepath.Join(home, "Downloads"))
+	key := "assets/img/sp/ui/keep.png"
+	mgr.ramCache.Set(key, &CacheItem{Key: key, Data: []byte("keep"), Size: 4})
+	deleted, freed, skipped := mgr.ClearAll()
+	if deleted != 0 || freed != 0 || skipped != 0 {
+		t.Fatalf("protected root should reject ClearAll: (%d,%d,%d)", deleted, freed, skipped)
+	}
+	if got, ok := mgr.ramCache.Get(key); !ok || got == nil {
+		t.Fatal("ClearAll must not clear RAM when root is rejected")
+	}
+}
 
-
-
-
+func TestAuditPreservesUnconfirmedAndLegacyFiles(t *testing.T) {
+	base := t.TempDir()
+	_ = EnsureRootMarker(base)
+	writeTestDiskFile(t, base, "assets/personal_data/profile.png", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRuser"))
+	writeTestDiskFile(t, base, "assets/img/sp/ui/legacy_broken.png", []byte("not-a-png"))
+	mgr := NewManager(base, 16)
+	defer mgr.Close()
+	res := mgr.AuditAndRepair()
+	if res["ok"] != true || res["corrupted"].(int) != 0 || res["unverified_corrupted"].(int) != 0 {
+		t.Fatalf("unverified files must not be auto-deleted, got %+v", res)
+	}
+	assertPathStatus(t, base, []string{"assets/personal_data/profile.png", "assets/img/sp/ui/legacy_broken.png"}, true)
+}

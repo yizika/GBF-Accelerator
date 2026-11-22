@@ -14,7 +14,7 @@ import (
 )
 
 
-const AppVersion = "2.5.1"
+const AppVersion = "2.6.0"
 
 type Config struct {
 	ListenHost           string  `json:"listen_host"`
@@ -22,6 +22,7 @@ type Config struct {
 	ControlPort          int     `json:"control_port"`
 	AllowLAN             bool    `json:"allow_lan"`
 	UpstreamProxy        string  `json:"upstream_proxy"`
+	AssetUpstreamProxy   string  `json:"asset_upstream_proxy"`
 	BackupUpstreamProxy  string  `json:"backup_upstream_proxy"`
 	EnableUpstreamFailover bool    `json:"enable_upstream_failover"`
 	UpstreamFailoverThresholdMS int `json:"upstream_failover_threshold_ms"`
@@ -52,6 +53,7 @@ type Config struct {
 	AssetKeepaliveExpiry float64 `json:"asset_keepalive_expiry"`
 	EnableAPITelemetry   bool    `json:"enable_api_telemetry"`
 	Language             string  `json:"language"`
+	Theme                string  `json:"theme"`
 	WindowWidth          int     `json:"window_width"`
 	WindowHeight         int     `json:"window_height"`
 	WindowMaximized      bool    `json:"window_maximized"`
@@ -73,6 +75,7 @@ func DefaultConfig() Config {
 		ControlPort:          8125,
 		AllowLAN:             false,
 		UpstreamProxy:        "auto",
+		AssetUpstreamProxy:   "",
 		BackupUpstreamProxy:  "",
 		EnableUpstreamFailover: false,
 		UpstreamFailoverThresholdMS: 2000,
@@ -96,13 +99,14 @@ func DefaultConfig() Config {
 		AutoStart:            false,
 		AutoCheckUpdate:      true,
 		APIMaxConnections:    16,
-		APIMaxKeepalive:      4,
-		APIKeepaliveExpiry:   20.0,
+		APIMaxKeepalive:      6,
+		APIKeepaliveExpiry:   45.0,
 		AssetMaxConnections:  32,
 		AssetMaxKeepalive:    16,
 		AssetKeepaliveExpiry: 60.0,
 		EnableAPITelemetry:   true,
 		Language:             "zh",
+		Theme:                "light",
 		WindowWidth:          880,
 		WindowHeight:         640,
 		WindowMaximized:      false,
@@ -192,6 +196,15 @@ func NormalizeLanguage(v string) string {
 	}
 }
 
+func NormalizeTheme(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "dark":
+		return "dark"
+	default:
+		return "light"
+	}
+}
+
 func (m *Manager) Load(cfgPath string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -227,6 +240,9 @@ func (m *Manager) Load(cfgPath string) error {
 	}
 	if _, ok := present["upstream_proxy"]; ok {
 		m.cfg.UpstreamProxy = loaded.UpstreamProxy
+	}
+	if _, ok := present["asset_upstream_proxy"]; ok {
+		m.cfg.AssetUpstreamProxy = strings.TrimSpace(loaded.AssetUpstreamProxy)
 	}
 	if _, ok := present["backup_upstream_proxy"]; ok { m.cfg.BackupUpstreamProxy = strings.TrimSpace(loaded.BackupUpstreamProxy) }
 	if _, ok := present["enable_upstream_failover"]; ok { m.cfg.EnableUpstreamFailover = loaded.EnableUpstreamFailover }
@@ -298,6 +314,9 @@ func (m *Manager) Load(cfgPath string) error {
 	if _, ok := present["language"]; ok {
 		m.cfg.Language = NormalizeLanguage(loaded.Language)
 	}
+	if _, ok := present["theme"]; ok {
+		m.cfg.Theme = NormalizeTheme(loaded.Theme)
+	}
 	if _, ok := present["window_width"]; ok && loaded.WindowWidth >= 400 {
 		m.cfg.WindowWidth = loaded.WindowWidth
 	}
@@ -341,6 +360,7 @@ func (m *Manager) Commit(candidate Config) error {
 	candidate.UpstreamFailoverConsecutiveFailures = normalizeUpstreamFailoverConsecutiveFailures(candidate.UpstreamFailoverConsecutiveFailures)
 	candidate.UpstreamFailoverCooldownSeconds = normalizeUpstreamFailoverCooldownSeconds(candidate.UpstreamFailoverCooldownSeconds)
 	candidate.Language = NormalizeLanguage(candidate.Language)
+	candidate.Theme = NormalizeTheme(candidate.Theme)
 	m.commitMu.Lock()
 
 	m.mu.Lock()
@@ -465,6 +485,20 @@ func (c Config) GetEffectiveUpstreamProxy() string {
 		return AutoDetectUpstreamProxy()
 	}
 	return c.UpstreamProxy
+}
+
+func (c Config) GetEffectiveAssetUpstreamProxy() string {
+	if c.DirectMode {
+		return ""
+	}
+	asset := strings.TrimSpace(c.AssetUpstreamProxy)
+	if asset == "" {
+		return c.GetEffectiveUpstreamProxy()
+	}
+	if strings.EqualFold(asset, "direct") {
+		return ""
+	}
+	return asset
 }
 
 func (m *Manager) GetEffectiveListenHost() string {
