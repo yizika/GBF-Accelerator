@@ -5,16 +5,24 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"gbf-proxy/config"
 )
 
 // MetaIndexFileName is the compact binary metadata snapshot stored at the cache root
 // to accelerate cold-start metadata lookups and tiered RAM warmup without reading
 // tens of thousands of individual .ext JSON files.
 const MetaIndexFileName = ".gbf_meta_index.v1"
+
+const (
+	MetaIndexVersion1     = 1
+	MetaIndexVersion2     = 2
+	FlagMetaIndexComplete = 1 << 0
+)
 
 var metaIndexMagic = [8]byte{'G', 'B', 'F', 'I', 'D', 'X', '0', '1'}
 
@@ -30,20 +38,40 @@ func writeStringLP(buf *bytes.Buffer, s string) {
 	buf.WriteString(s)
 }
 
-func readStringLP(r *bytes.Reader) (string, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return "", err
+func readStringLPCursor(s string, pos *int) (string, bool) {
+	p := *pos
+	if p+2 > len(s) {
+		return "", false
 	}
-	n := int(binary.LittleEndian.Uint16(lenBuf[:]))
+	n := int(uint16(s[p]) | uint16(s[p+1])<<8)
+	p += 2
 	if n == 0 {
-		return "", nil
+		*pos = p
+		return "", true
 	}
-	b := make([]byte, n)
-	if _, err := io.ReadFull(r, b); err != nil {
-		return "", err
+	if p+n > len(s) {
+		return "", false
 	}
-	return string(b), nil
+	*pos = p + n
+	return s[p : p+n], true
+}
+
+func internMetaStr(m map[string]string, s string) string {
+	if s == "" {
+		return ""
+	}
+	if v, ok := m[s]; ok {
+		return v
+	}
+	m[s] = s
+	return s
+}
+
+func removeStrayMetaIndexExt(indexPath string) {
+	extPath := indexPath + ".ext"
+	if fi, err := os.Lstat(extPath); err == nil && fi.Mode().IsRegular() {
+		_ = os.Remove(extPath)
+	}
 }
 
 func (m *Manager) loadMetaIndexFromBase(base string, expectedGen uint64) int {
@@ -51,6 +79,7 @@ func (m *Manager) loadMetaIndexFromBase(base string, expectedGen uint64) int {
 		return 0
 	}
 	indexPath := filepath.Join(base, MetaIndexFileName)
+	removeStrayMetaIndexExt(indexPath)
 	fi, err := os.Stat(indexPath)
 	if err != nil || fi.IsDir() || fi.Size() < 20 || fi.Size() > metaIndexMaxFileBytes {
 		return 0
@@ -70,50 +99,81 @@ func (m *Manager) loadMetaIndexFromBase(base string, expectedGen uint64) int {
 	}
 
 	version := binary.LittleEndian.Uint32(raw[8:12])
-	if version != 1 {
+	var count uint32
+	var flags uint32
+	var payloadOffset int
+
+	switch version {
+	case MetaIndexVersion1:
+		count = binary.LittleEndian.Uint32(raw[12:16])
+		payloadOffset = 16
+		flags = 0
+	case MetaIndexVersion2:
+		if payloadEnd < 20 {
+			return 0
+		}
+		flags = binary.LittleEndian.Uint32(raw[12:16])
+		count = binary.LittleEndian.Uint32(raw[16:20])
+		payloadOffset = 20
+	default:
 		return 0
 	}
-	count := binary.LittleEndian.Uint32(raw[12:16])
-	r := bytes.NewReader(raw[16:payloadEnd])
+
+	m.metaIndexComplete.Store((flags & FlagMetaIndexComplete) != 0)
+	payloadBytes := raw[payloadOffset:payloadEnd]
+	payloadStr := string(payloadBytes)
+	pos := 0
+	internMap := make(map[string]string, 32)
+	internMap["gbf"] = "gbf"
+	internMap["gzip"] = "gzip"
 
 	loaded := 0
 	for i := uint32(0); i < count; i++ {
-		ramKey, err := readStringLP(r)
-		if err != nil {
+		ramKey, ok := readStringLPCursor(payloadStr, &pos)
+		if !ok {
 			break
 		}
-		ns, err := readStringLP(r)
-		if err != nil {
+		ns, ok := readStringLPCursor(payloadStr, &pos)
+		if !ok {
 			break
 		}
-		var nums [24]byte
-		if _, err := io.ReadFull(r, nums[:]); err != nil {
+		if pos+24 > len(payloadBytes) {
 			break
 		}
-		mtimeNano := int64(binary.LittleEndian.Uint64(nums[0:8]))
-		size := int64(binary.LittleEndian.Uint64(nums[8:16]))
-		accessTime := int64(binary.LittleEndian.Uint64(nums[16:24]))
+		mtimeNano := int64(binary.LittleEndian.Uint64(payloadBytes[pos : pos+8]))
+		size := int64(binary.LittleEndian.Uint64(payloadBytes[pos+8 : pos+16]))
+		accessTime := int64(binary.LittleEndian.Uint64(payloadBytes[pos+16 : pos+24]))
+		pos += 24
 
-		ct, err := readStringLP(r)
-		if err != nil {
+		ct, ok := readStringLPCursor(payloadStr, &pos)
+		if !ok {
 			break
 		}
-		ce, err := readStringLP(r)
-		if err != nil {
+		ce, ok := readStringLPCursor(payloadStr, &pos)
+		if !ok {
 			break
 		}
-		etag, err := readStringLP(r)
-		if err != nil {
+		etag, ok := readStringLPCursor(payloadStr, &pos)
+		if !ok {
 			break
 		}
-		lm, err := readStringLP(r)
-		if err != nil {
+		lm, ok := readStringLPCursor(payloadStr, &pos)
+		if !ok {
 			break
 		}
-		flags, err := r.ReadByte()
-		if err != nil {
+		if pos >= len(payloadBytes) {
 			break
 		}
+		entryFlags := payloadBytes[pos]
+		pos++
+
+		if isReservedCacheControlKey(ramKey) {
+			continue
+		}
+
+		ns = internMetaStr(internMap, ns)
+		ct = internMetaStr(internMap, ct)
+		ce = internMetaStr(internMap, ce)
 
 		m.persistMu.RLock()
 		genMismatch := m.generation != expectedGen
@@ -134,9 +194,9 @@ func (m *Manager) loadMetaIndexFromBase(base string, expectedGen uint64) int {
 				contentEncoding: ce,
 				etag:            etag,
 				lastModified:    lm,
-				exists:          flags&1 != 0,
-				hasMeta:         flags&2 != 0,
-				verified:        flags&4 != 0,
+				exists:          entryFlags&1 != 0,
+				hasMeta:         entryFlags&2 != 0,
+				verified:        entryFlags&4 != 0,
 			}
 			loaded++
 		}
@@ -225,7 +285,7 @@ func (m *Manager) saveMetaIndex(blocking bool) error {
 		shard.mu.RLock()
 		if len(shard.items) > 0 {
 			for k, v := range shard.items {
-				if v.exists && v.hasMeta && v.size > 0 {
+				if v.exists && v.hasMeta && v.size > 0 && !isReservedCacheControlKey(k) {
 					all = append(all, kvEntry{key: k, val: v})
 				}
 			}
@@ -238,11 +298,16 @@ func (m *Manager) saveMetaIndex(blocking bool) error {
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(16 + len(all)*96 + 4)
+	buf.Grow(20 + len(all)*96 + 4)
 	buf.Write(metaIndexMagic[:])
-	var hdr [8]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], 1)
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(all)))
+	var hdr [12]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], MetaIndexVersion2)
+	var flags uint32
+	if m.metaIndexComplete.Load() {
+		flags |= FlagMetaIndexComplete
+	}
+	binary.LittleEndian.PutUint32(hdr[4:8], flags)
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(all)))
 	buf.Write(hdr[:])
 
 	for _, item := range all {
@@ -309,6 +374,7 @@ func (m *Manager) saveMetaIndex(blocking bool) error {
 	if registered {
 		m.popTempFileToken(tmpPath)
 	}
+	removeStrayMetaIndexExt(indexPath)
 	return nil
 }
 
@@ -347,4 +413,178 @@ func (m *Manager) diskMetaCount() int {
 		shard.mu.RUnlock()
 	}
 	return total
+}
+
+// StartBackgroundMetaIndexBackfill schedules a low-priority, foreground-yielding
+// background scan to build .gbf_meta_index.v1 for pre-existing disk caches (e.g.
+// imported ACGPower cache directories) when no metadata snapshot is present yet.
+// Safe to call multiple times; at most one backfill runs per cache directory generation.
+func (m *Manager) StartBackgroundMetaIndexBackfill(fg ForegroundWaiter, initialDelay time.Duration) {
+	if m == nil {
+		return
+	}
+	select {
+	case <-m.stopPersist:
+		return
+	default:
+	}
+	if !m.metaBackfillStarted.CompareAndSwap(false, true) {
+		return
+	}
+
+	m.metaBackfillWg.Add(1)
+	go func() {
+		defer m.metaBackfillWg.Done()
+
+		if initialDelay > 0 {
+			timer := time.NewTimer(initialDelay)
+			select {
+			case <-m.stopPersist:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		m.waitMetaIndexLoad(5 * time.Second)
+		if m.isMetaIndexComplete() {
+			return
+		}
+		m.BackfillMetaIndex(fg, m.stopPersist)
+	}()
+}
+
+// BackfillMetaIndex walks the active cache directory reading only .ext metadata files
+// (never asset bodies) to populate in-memory diskMetaShards and persist .gbf_meta_index.v1.
+// It yields immediately when foreground traffic is active and aborts cleanly on cancelCh
+// or cache generation changes. Returns the number of newly indexed entries.
+func (m *Manager) BackfillMetaIndex(fg ForegroundWaiter, cancelCh <-chan struct{}) int {
+	if m == nil {
+		return 0
+	}
+	m.persistMu.RLock()
+	startGen := m.generation
+	m.persistMu.RUnlock()
+
+	m.mu.RLock()
+	base := m.cacheBase
+	m.mu.RUnlock()
+	if base == "" {
+		return 0
+	}
+	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
+		return 0
+	}
+
+	added := 0
+	aborted := false
+	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+		if cancelCh != nil {
+			select {
+			case <-cancelCh:
+				aborted = true
+				return filepath.SkipAll
+			default:
+			}
+		}
+		m.persistMu.RLock()
+		genChanged := m.generation != startGen
+		m.persistMu.RUnlock()
+		if genChanged {
+			aborted = true
+			return filepath.SkipAll
+		}
+		if fg != nil && !fg.IsForegroundIdle() {
+			if !fg.WaitForegroundIdle(cancelCh) {
+				aborted = true
+				return filepath.SkipAll
+			}
+		}
+
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return nil
+		}
+		baseName := d.Name()
+		if baseName == RootMarkerFileName || baseName == MetaIndexFileName || config.IsSystemJunk(baseName) {
+			return nil
+		}
+		if strings.HasSuffix(p, ".ext") || strings.Contains(p, ".tmp.") || IsAcceleratorQuarantineFile(p) {
+			return nil
+		}
+
+		info, infoErr := d.Info()
+		if infoErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			return nil
+		}
+		ns, cleanKey, ramKey, ok := resolveDiskFileOwner(base, p)
+		if !ok {
+			return nil
+		}
+
+		mtimeNano := info.ModTime().UnixNano()
+		size := info.Size()
+		if existing, exists := m.getDiskMeta(ramKey); exists && existing.hasMeta && existing.verified && existing.mtimeNano == mtimeNano && existing.size == size {
+			return nil
+		}
+
+		metaBytes, rErr := os.ReadFile(p + ".ext")
+		if rErr != nil {
+			return nil
+		}
+		meta, parseOK := parseExtFile(metaBytes)
+		if !parseOK || !meta.Verified || meta.Size != size || meta.MTimeNano != mtimeNano || !isDiskFileOwnedByNamespace(ns, cleanKey, meta, true) {
+			return nil
+		}
+
+		ct := resolveContentType(meta.ContentType, p)
+		etag := meta.ETag
+		if etag == "" {
+			etag = fmt.Sprintf("\"%x-%x\"", mtimeNano/1e9, size)
+		}
+		at := meta.AccessTime
+		if at == 0 {
+			at = info.ModTime().Unix()
+		}
+
+		m.persistMu.RLock()
+		if m.generation != startGen {
+			m.persistMu.RUnlock()
+			aborted = true
+			return filepath.SkipAll
+		}
+		shard := m.diskMetaShard(ramKey)
+		shard.mu.Lock()
+		if cur, exists := shard.items[ramKey]; (!exists || !cur.hasMeta) && len(shard.items) < diskMetaShardMaxItems {
+			shard.items[ramKey] = diskMetaEntry{
+				namespace:       ns,
+				mtimeNano:       mtimeNano,
+				size:            size,
+				accessTime:      at,
+				contentType:     ct,
+				contentEncoding: meta.ContentEncoding,
+				etag:            etag,
+				lastModified:    meta.LastModified,
+				exists:          true,
+				hasMeta:         true,
+				verified:        true,
+			}
+			added++
+		}
+		shard.mu.Unlock()
+		m.persistMu.RUnlock()
+		return nil
+	})
+
+	if added > 0 {
+		m.metaIndexDirty.Store(true)
+	}
+	if !aborted {
+		m.metaIndexLoaded.Store(true)
+		m.metaIndexComplete.Store(true)
+		_ = m.saveMetaIndex(false)
+	}
+	return added
 }

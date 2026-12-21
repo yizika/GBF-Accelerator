@@ -50,10 +50,11 @@ type discoveredRef struct {
 }
 
 type prefetchItem struct {
-	prio  int
-	host  string
-	path  string
-	depth uint8
+	prio           int
+	host           string
+	path           string
+	depth          uint8
+	fromForeground bool
 }
 
 const (
@@ -189,7 +190,11 @@ func (f *prefetchDeadFilter) Len() int {
 	return len(f.items)
 }
 
-const defaultPrefetchWorkers = 3
+const (
+	defaultPrefetchWorkers = 3
+	defaultDiskWarmWorkers = 2
+	maxDiskWarmItemBytes   = 512 * 1024 // Covers 99.2% of GBF static assets without RAM churn
+)
 
 type PrefetchEngine struct {
 	srv               *ProxyServer
@@ -197,6 +202,7 @@ type PrefetchEngine struct {
 	prio1Queue        chan prefetchItem // High: JS / JSON
 	prio2Queue        chan prefetchItem // Medium: Images / Textures
 	prio3Queue        chan prefetchItem // Low: Audio / Other
+	diskWarmCh        chan prefetchItem // Local-only Disk->RAM Probation warmup (zero network traffic)
 	execCh            chan prefetchItem
 	execSlots         chan struct{}
 	inflightMu        sync.Mutex
@@ -220,6 +226,7 @@ func newPrefetchEngine(srv *ProxyServer) *PrefetchEngine {
 		prio1Queue:        make(chan prefetchItem, 256),
 		prio2Queue:        make(chan prefetchItem, 256),
 		prio3Queue:        make(chan prefetchItem, 256),
+		diskWarmCh:        make(chan prefetchItem, 128),
 		execCh:            make(chan prefetchItem, defaultPrefetchWorkers),
 		execSlots:         make(chan struct{}, defaultPrefetchWorkers),
 		inflight:          make(map[string]struct{}),
@@ -233,7 +240,7 @@ func newPrefetchEngine(srv *ProxyServer) *PrefetchEngine {
 	}
 	defaultHost := defaultGBFHost
 	pe.activeGBFHost.Store(&defaultHost)
-	pe.workersWg.Add(2 + defaultPrefetchWorkers)
+	pe.workersWg.Add(2 + defaultPrefetchWorkers + defaultDiskWarmWorkers)
 	go func() {
 		defer pe.workersWg.Done()
 		pe.discoveryWorker()
@@ -246,6 +253,12 @@ func newPrefetchEngine(srv *ProxyServer) *PrefetchEngine {
 		go func() {
 			defer pe.workersWg.Done()
 			pe.fetchExecutor()
+		}()
+	}
+	for i := 0; i < defaultDiskWarmWorkers; i++ {
+		go func() {
+			defer pe.workersWg.Done()
+			pe.diskWarmWorker()
 		}()
 	}
 	return pe
@@ -527,6 +540,53 @@ func getPrefetchPriorityLower(p string) int {
 	return 4
 }
 
+// nextQuotedSlashWindow returns the earliest index cand >= from where a quote or '('
+// appears within [1..10] bytes before a '/' byte, along with the '/' index slashIdx.
+// Both assetRefRe and cjsImgRefRe require this exact prefix structure, allowing
+// extractAssetRefs to skip non-matching spans at bytes.IndexByte speed.
+func nextQuotedSlashWindow(body []byte, from int) (cand int, slashIdx int) {
+	search := from
+	for search < len(body) {
+		rel := bytes.IndexByte(body[search:], '/')
+		if rel < 0 {
+			return -1, -1
+		}
+		sIdx := search + rel
+		winStart := sIdx - 10
+		if winStart < from {
+			winStart = from
+		}
+		for k := winStart; k < sIdx; k++ {
+			c := body[k]
+			if c == '\'' || c == '"' || c == '(' {
+				return k, sIdx
+			}
+		}
+		search = sIdx + 1
+	}
+	return -1, -1
+}
+
+func assetScanWindowEnd(body []byte, slashIdx int) int {
+	bodyLen := len(body)
+	windowEnd := slashIdx + 512
+	if windowEnd >= bodyLen {
+		return bodyLen
+	}
+	limit := slashIdx + 1024
+	if limit > bodyLen {
+		limit = bodyLen
+	}
+	for windowEnd < limit {
+		b := body[windowEnd]
+		windowEnd++
+		if b == '"' || b == '\'' || b == ')' || b <= ' ' || b == ',' || b == ';' {
+			break
+		}
+	}
+	return windowEnd
+}
+
 func (pe *PrefetchEngine) extractAssetRefs(urlPath string, body []byte, defaultHost string) [][2]string {
 	seen := make(map[string]struct{})
 	var refs [][2]string
@@ -541,25 +601,31 @@ func (pe *PrefetchEngine) extractAssetRefs(urlPath string, body []byte, defaultH
 		refs = append(refs, [2]string{defaultHost, twinCJS})
 	}
 
-	// 2. Standard asset references (streamed with early exit)
+	// 2. Standard asset references (streamed with early exit and SIMD '/' window seek)
 	offset := 0
 	bodyLen := len(body)
 	scannedMatches := 0
 	for len(refs) < 120 && offset < bodyLen && scannedMatches < 300 {
-		loc := assetRefRe.FindSubmatchIndex(body[offset:])
-		if loc == nil {
+		cand, slashIdx := nextQuotedSlashWindow(body, offset)
+		if cand < 0 {
 			break
+		}
+		windowEnd := assetScanWindowEnd(body, slashIdx)
+		loc := assetRefRe.FindSubmatchIndex(body[cand:windowEnd])
+		if loc == nil {
+			offset = slashIdx + 1
+			continue
 		}
 		scannedMatches++
 		var refHost string
 		if loc[2] >= 0 && loc[3] >= 0 {
-			hBytes := body[offset+loc[2] : offset+loc[3]]
+			hBytes := body[cand+loc[2] : cand+loc[3]]
 			refHost = strings.ToLower(string(hBytes))
 			if refHost != "" && !isGBFAkamaiHost(refHost) && !isDomainOrSubdomain(refHost, "granbluefantasy.jp") && !isDomainOrSubdomain(refHost, "granbluefantasy.com") {
 				if loc[1] == 0 {
-					offset++
+					offset = cand + 1
 				} else {
-					offset += loc[1]
+					offset = cand + loc[1]
 				}
 				continue
 			}
@@ -569,7 +635,7 @@ func (pe *PrefetchEngine) extractAssetRefs(urlPath string, body []byte, defaultH
 		}
 
 		if loc[4] >= 0 && loc[5] >= 0 {
-			pBytes := body[offset+loc[4] : offset+loc[5]]
+			pBytes := body[cand+loc[4] : cand+loc[5]]
 			if len(pBytes) <= 200 {
 				for len(pBytes) > 0 && pBytes[0] == '/' {
 					pBytes = pBytes[1:]
@@ -584,13 +650,13 @@ func (pe *PrefetchEngine) extractAssetRefs(urlPath string, body []byte, defaultH
 		}
 
 		if loc[1] == 0 {
-			offset++
+			offset = cand + 1
 		} else {
-			offset += loc[1]
+			offset = cand + loc[1]
 		}
 	}
 
-	// 3. CreateJS & Game.imgUri spritesheets and textures (streamed with early exit)
+	// 3. CreateJS & Game.imgUri spritesheets and textures (streamed with early exit and SIMD '/' window seek)
 	if len(refs) < 120 && scannedMatches < 300 {
 		imgPrefix := "/assets/img"
 		if strings.HasPrefix(cleanURL, "/assets_en/") {
@@ -598,13 +664,19 @@ func (pe *PrefetchEngine) extractAssetRefs(urlPath string, body []byte, defaultH
 		}
 		offset = 0
 		for len(refs) < 120 && offset < bodyLen && scannedMatches < 300 {
-			loc := cjsImgRefRe.FindSubmatchIndex(body[offset:])
-			if loc == nil {
+			cand, slashIdx := nextQuotedSlashWindow(body, offset)
+			if cand < 0 {
 				break
+			}
+			windowEnd := assetScanWindowEnd(body, slashIdx)
+			loc := cjsImgRefRe.FindSubmatchIndex(body[cand:windowEnd])
+			if loc == nil {
+				offset = slashIdx + 1
+				continue
 			}
 			scannedMatches++
 			if loc[2] >= 0 && loc[3] >= 0 {
-				rawBytes := body[offset+loc[2] : offset+loc[3]]
+				rawBytes := body[cand+loc[2] : cand+loc[3]]
 				if len(rawBytes) <= 200 {
 					var imgPath string
 					if bytes.HasPrefix(rawBytes, []byte("sp/")) {
@@ -623,9 +695,9 @@ func (pe *PrefetchEngine) extractAssetRefs(urlPath string, body []byte, defaultH
 				}
 			}
 			if loc[1] == 0 {
-				offset++
+				offset = cand + 1
 			} else {
-				offset += loc[1]
+				offset = cand + loc[1]
 			}
 		}
 	}
@@ -651,6 +723,20 @@ func (pe *PrefetchEngine) dispatchDiscoveredRefsWithDepth(refs []discoveredRef, 
 		ns, _ := NormalizeAssetNamespace(h)
 		cleanP, _, _ := strings.Cut(p, "?")
 		if pe.srv.cacheMgr.HasCacheWithNamespace(ns, cleanP) {
+			if ci := pe.srv.cacheMgr.PeekAnyRAMWithNamespace(ns, cleanP); ci != nil {
+				// Already resident in RAM: still cascade P1 scripts (depth 0 -> 1) so
+				// referenced battle sprites on disk can be warmed into RAM Probation.
+				if depth < 1 && prio == 1 && len(ci.Data) > 0 {
+					pe.maybeEnqueueDiscoveryWithDepth(h, cleanP, ci.Data, depth+1)
+				}
+			} else if pe.diskWarmCh != nil {
+				// Asset is on disk only: asynchronously preload into SLRU Probation
+				// with zero network traffic so the browser hits RAM in <0.1ms.
+				select {
+				case pe.diskWarmCh <- prefetchItem{prio: prio, host: h, path: cleanP, depth: depth}:
+				default:
+				}
+			}
 			continue
 		}
 		if pe.deadFilter != nil && pe.deadFilter.IsDead(h, cleanP) {
@@ -781,6 +867,60 @@ func (pe *PrefetchEngine) fetchExecutor() {
 			case pe.execSlots <- struct{}{}:
 			case <-pe.stopChan:
 				return
+			}
+		}
+	}
+}
+
+// EnqueueForegroundDiskWarm asynchronously queues a small disk-only asset hit by a
+// foreground conditional request so diskWarmWorker loads it into RAM SLRU Probation
+// once foreground traffic is idle, without adding latency to the 304 response.
+func (pe *PrefetchEngine) EnqueueForegroundDiskWarm(host, urlPath string) {
+	if pe == nil || pe.diskWarmCh == nil || pe.IsStopped() {
+		return
+	}
+	cleanP, _, _ := strings.Cut(urlPath, "?")
+	if cleanP == "" {
+		return
+	}
+	select {
+	case pe.diskWarmCh <- prefetchItem{
+		prio:           2,
+		host:           host,
+		path:           cleanP,
+		depth:          1,
+		fromForeground: true,
+	}:
+	default:
+	}
+}
+
+func (pe *PrefetchEngine) diskWarmWorker() {
+	for {
+		select {
+		case <-pe.stopChan:
+			return
+		case item := <-pe.diskWarmCh:
+			if pe.srv == nil || pe.srv.cacheMgr == nil || pe.srv.stats == nil || pe.srv.cfgMgr == nil {
+				continue
+			}
+			if !pe.srv.stats.WaitForegroundIdle(pe.stopChan) {
+				return
+			}
+			cfg := pe.srv.cfgMgr.Get()
+			if !cfg.EnableRAMCache || (!cfg.EnablePrefetch && !item.fromForeground) {
+				continue
+			}
+			ns, _ := NormalizeAssetNamespace(item.host)
+			ci, warmed := pe.srv.cacheMgr.WarmSingleDiskItem(ns, item.path, maxDiskWarmItemBytes)
+			if !warmed && item.depth < 1 && item.prio == 1 {
+				// A concurrent depth=1 warm (e.g. manifest -> twin CJS) or foreground read
+				// may have admitted this script into RAM ahead of the depth=0 warm task.
+				// Peek RAM so depth 0 -> 1 sprite cascade is still triggered once.
+				ci = pe.srv.cacheMgr.PeekAnyRAMWithNamespace(ns, item.path)
+			}
+			if ci != nil && item.depth < 1 && item.prio == 1 && len(ci.Data) > 0 {
+				pe.maybeEnqueueDiscoveryWithDepth(item.host, item.path, ci.Data, item.depth+1)
 			}
 		}
 	}
@@ -979,7 +1119,7 @@ func (pe *PrefetchEngine) processFetchItem(item prefetchItem) {
 
 func isGameDataAPI(method, cleanPath string) bool {
 	cleanPath = strings.TrimSuffix(cleanPath, "/")
-	if method == http.MethodPost && cleanPath == "/rest/multiraid/start.json" {
+	if method == http.MethodPost && (cleanPath == "/rest/multiraid/start.json" || cleanPath == "/rest/raid/start.json") {
 		return true
 	}
 	if method == http.MethodGet && isClearedQuestScenarioPath(cleanPath) {
@@ -1011,7 +1151,7 @@ func isClearedQuestScenarioPath(cleanPath string) bool {
 
 func (pe *PrefetchEngine) extractGameDataRefs(cand prefetchCandidate) []discoveredRef {
 	cleanPath := strings.TrimSuffix(cand.path, "/")
-	if cand.reqMethod == http.MethodPost && cleanPath == "/rest/multiraid/start.json" {
+	if cand.reqMethod == http.MethodPost && (cleanPath == "/rest/multiraid/start.json" || cleanPath == "/rest/raid/start.json") {
 		return pe.extractMultiRaidRefs(cand)
 	}
 	if cand.reqMethod == http.MethodGet && isClearedQuestScenarioPath(cleanPath) {

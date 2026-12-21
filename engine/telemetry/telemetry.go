@@ -37,7 +37,8 @@ const (
 )
 
 type prefetchSavedShard struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
+	count atomic.Int32
 	items map[string]struct{}
 }
 
@@ -72,19 +73,21 @@ type Stats struct {
 	ProtoH1     atomic.Int64
 	ProtoH2     atomic.Int64
 
-	mu             sync.RWMutex
-	logBuf         []LogEntry
-	logIdx         int
-	logCount       int
-	subMu          sync.RWMutex
-	subscribers    []chan LogEntry
-	prefetchShards [prefetchSavedShardCount]prefetchSavedShard
-	logChan        chan LogEntry
+	mu                   sync.RWMutex
+	logBuf               []LogEntry
+	logIdx               int
+	logCount             int
+	subMu                sync.RWMutex
+	subscribers          []chan LogEntry
+	prefetchTrackedCount atomic.Int64
+	prefetchShards       [prefetchSavedShardCount]prefetchSavedShard
+	logChan              chan LogEntry
 
-	idleMu     sync.Mutex
-	idleChan   chan struct{}
-	closedChan chan struct{}
-	closed     bool
+	idleMu      sync.Mutex
+	idleWaiters atomic.Int32
+	idleChan    chan struct{}
+	closedChan  chan struct{}
+	closed      bool
 
 	// Fixed-capacity ring buffer of upstream request latencies (milliseconds).
 	latMu    sync.Mutex
@@ -103,7 +106,6 @@ func NewStats() *Stats {
 		logBuf:      make([]LogEntry, maxLogEntries),
 		subscribers: make([]chan LogEntry, 0),
 		logChan:     make(chan LogEntry, 1024),
-		idleChan:    make(chan struct{}),
 		closedChan:  make(chan struct{}),
 	}
 	for i := range s.prefetchShards {
@@ -158,33 +160,33 @@ func (s *Stats) IsForegroundIdle() bool {
 }
 
 func (s *Stats) NotifyForegroundIdle() {
-	if !s.IsForegroundIdle() {
+	if s.idleWaiters.Load() <= 0 || !s.IsForegroundIdle() {
 		return
 	}
 	s.idleMu.Lock()
-	defer s.idleMu.Unlock()
-	if s.closed {
-		return
+	if !s.closed && s.IsForegroundIdle() && s.idleChan != nil {
+		close(s.idleChan)
+		s.idleChan = nil
 	}
-	if !s.IsForegroundIdle() {
-		return
-	}
-	if s.idleChan != nil {
-		select {
-		case <-s.idleChan:
-		default:
-			close(s.idleChan)
-		}
-		s.idleChan = make(chan struct{})
-	}
+	s.idleMu.Unlock()
 }
 
 func (s *Stats) WaitForegroundIdle(stopChan <-chan struct{}) bool {
+	if s.IsForegroundIdle() {
+		return true
+	}
+	s.idleWaiters.Add(1)
+	defer s.idleWaiters.Add(-1)
+
 	for !s.IsForegroundIdle() {
 		s.idleMu.Lock()
 		if s.closed {
 			s.idleMu.Unlock()
 			return false
+		}
+		if s.IsForegroundIdle() {
+			s.idleMu.Unlock()
+			return true
 		}
 		if s.closedChan == nil {
 			s.closedChan = make(chan struct{})
@@ -195,10 +197,6 @@ func (s *Stats) WaitForegroundIdle(stopChan <-chan struct{}) bool {
 		}
 		idleCh := s.idleChan
 		s.idleMu.Unlock()
-
-		if s.IsForegroundIdle() {
-			return true
-		}
 
 		select {
 		case <-stopChan:
@@ -228,10 +226,16 @@ func (s *Stats) MarkPrefetchSaved(path string) {
 	shard := &s.prefetchShards[idx]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	shard.items[path] = struct{}{}
+	if _, exists := shard.items[path]; !exists {
+		shard.items[path] = struct{}{}
+		shard.count.Add(1)
+		s.prefetchTrackedCount.Add(1)
+	}
 	if len(shard.items) > 128 {
 		for k := range shard.items {
 			delete(shard.items, k)
+			shard.count.Add(-1)
+			s.prefetchTrackedCount.Add(-1)
 			if len(shard.items) <= 96 {
 				break
 			}
@@ -240,12 +244,26 @@ func (s *Stats) MarkPrefetchSaved(path string) {
 }
 
 func (s *Stats) CheckAndRecordPrefetchReused(path string) {
+	if s.prefetchTrackedCount.Load() == 0 {
+		return
+	}
 	idx := int(prefetchHash(path) & (prefetchSavedShardCount - 1))
 	shard := &s.prefetchShards[idx]
-	shard.mu.Lock()
+	if shard.count.Load() == 0 {
+		return
+	}
+	shard.mu.RLock()
 	_, ok := shard.items[path]
+	shard.mu.RUnlock()
+	if !ok {
+		return
+	}
+	shard.mu.Lock()
+	_, ok = shard.items[path]
 	if ok {
 		delete(shard.items, path)
+		shard.count.Add(-1)
+		s.prefetchTrackedCount.Add(-1)
 	}
 	shard.mu.Unlock()
 	if ok {
@@ -314,6 +332,7 @@ func (s *Stats) Close() {
 			default:
 				close(s.idleChan)
 			}
+			s.idleChan = nil
 		}
 		s.idleMu.Unlock()
 	})

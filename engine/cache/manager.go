@@ -67,6 +67,7 @@ type Manager struct {
 	sf                 *SingleFlight
 	missingShards      [missingCacheShardCount]missingCacheShard
 	diskMetaShards     [diskMetaShardCount]diskMetaShard
+	knownDirs          [knownDirShardCount]knownDirShard
 	tokenShards        [tokenShardCount]tokenShard
 	tempTokensMu       sync.Mutex
 	tempTokens         map[string]opToken
@@ -89,8 +90,11 @@ type Manager struct {
 	metaIndexSaveMu           sync.Mutex
 	metaIndexDirty            atomic.Bool
 	metaIndexLoaded           atomic.Bool
+	metaIndexComplete         atomic.Bool
 	metaWritesSinceFlush      atomic.Int64
 	metaPeriodicFlushInFlight atomic.Bool
+	metaBackfillStarted       atomic.Bool
+	metaBackfillWg            sync.WaitGroup
 }
 
 func (m *Manager) SetBeforeClearAllRemoveHookForTest(hook func(relPath string)) {
@@ -141,7 +145,60 @@ const (
 	missingCacheShardCount = 16
 	diskMetaShardCount     = 16
 	diskMetaShardMaxItems  = 16384
+	knownDirShardCount     = 16
+	knownDirShardMaxItems  = 1024
 )
+
+type knownDirShard struct {
+	mu   sync.RWMutex
+	dirs map[string]struct{}
+}
+
+func (m *Manager) initKnownDirShards() {
+	for i := range m.knownDirs {
+		m.knownDirs[i].dirs = make(map[string]struct{})
+	}
+}
+
+func (m *Manager) knownDirShard(dir string) *knownDirShard {
+	return &m.knownDirs[int(fnv32(dir)&(knownDirShardCount-1))]
+}
+
+func (m *Manager) clearKnownDirs() {
+	for i := range m.knownDirs {
+		shard := &m.knownDirs[i]
+		shard.mu.Lock()
+		shard.dirs = make(map[string]struct{})
+		shard.mu.Unlock()
+	}
+}
+
+func (m *Manager) invalidateKnownDir(dir string) {
+	shard := m.knownDirShard(dir)
+	shard.mu.Lock()
+	delete(shard.dirs, dir)
+	shard.mu.Unlock()
+}
+
+func (m *Manager) ensureDirCached(dir string) error {
+	shard := m.knownDirShard(dir)
+	shard.mu.RLock()
+	_, ok := shard.dirs[dir]
+	shard.mu.RUnlock()
+	if ok {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	shard.mu.Lock()
+	if shard.dirs == nil || len(shard.dirs) >= knownDirShardMaxItems {
+		shard.dirs = make(map[string]struct{})
+	}
+	shard.dirs[dir] = struct{}{}
+	shard.mu.Unlock()
+	return nil
+}
 
 type diskMetaEntry struct {
 	namespace       string
@@ -202,6 +259,13 @@ func (m *Manager) getDiskMeta(key string) (diskMetaEntry, bool) {
 
 func (m *Manager) recordDiskPresence(key string, mtimeNano int64, size int64) {
 	shard := m.diskMetaShard(key)
+	shard.mu.RLock()
+	if entry, ok := shard.items[key]; ok && entry.exists && entry.mtimeNano == mtimeNano && entry.size == size {
+		shard.mu.RUnlock()
+		return
+	}
+	shard.mu.RUnlock()
+
 	shard.mu.Lock()
 	if entry, ok := shard.items[key]; ok {
 		if entry.mtimeNano != mtimeNano || entry.size != size {
@@ -391,6 +455,7 @@ func NewManager(cacheBase string, ramMaxMB int) *Manager {
 	}
 	m.initMissingCacheShards()
 	m.initDiskMetaShards()
+	m.initKnownDirShards()
 	m.initTokenShards()
 	m.ramEnabled.Store(true)
 	m.autoRepair.Store(true)
@@ -417,6 +482,15 @@ func (m *Manager) Close() {
 		select {
 		case <-m.persistDone:
 		case <-time.After(3 * time.Second):
+		}
+		backfillDone := make(chan struct{})
+		go func() {
+			m.metaBackfillWg.Wait()
+			close(backfillDone)
+		}()
+		select {
+		case <-backfillDone:
+		case <-time.After(1 * time.Second):
 		}
 		m.waitMetaIndexLoad(500 * time.Millisecond)
 		m.flushMetaIndexOnClose()
@@ -464,11 +538,18 @@ func (m *Manager) SetCacheBase(base string) {
 func (m *Manager) resetVolatileState(reason string) {
 	m.clearMissing()
 	m.clearDiskMeta()
+	m.clearKnownDirs()
 	m.clearTokenShards()
 	m.clearTempTokens()
 	m.invalidateSnapshots(reason)
 	m.metaIndexLoaded.Store(false)
+	m.metaIndexComplete.Store(false)
 	m.metaIndexDirty.Store(false)
+	m.metaBackfillStarted.Store(false)
+}
+
+func (m *Manager) isMetaIndexComplete() bool {
+	return m.metaIndexComplete.Load()
 }
 
 func (m *Manager) SetRAMEnabled(enabled bool) {
@@ -751,6 +832,130 @@ func (m *Manager) PeekRAMWithNamespace(ns, urlPath string) *CacheItem {
 	return nil
 }
 
+// PeekAnyRAMWithNamespace returns an item from ResidentPool (RAM Boost) or SLRU RAM cache
+// without promoting it or updating LRU order.
+func (m *Manager) PeekAnyRAMWithNamespace(ns, urlPath string) *CacheItem {
+	normNS, cleanKey, ok := canonicalizeNSAndKey(ns, urlPath)
+	if !ok {
+		return nil
+	}
+	ramKey := makeRAMKey(normNS, cleanKey)
+	if m.residentPool != nil && m.residentPool.Enabled() {
+		if item, ok := m.residentPool.Get(ramKey); ok {
+			return item
+		}
+	}
+	if m.ramEnabled.Load() {
+		if item, ok := m.ramCache.Peek(ramKey); ok {
+			return item
+		}
+	}
+	return nil
+}
+
+// IsInRAMWithNamespace reports whether the asset is currently resident in either
+// ResidentPool (RAM Boost) or the SLRU RAM cache, with zero disk I/O.
+func (m *Manager) IsInRAMWithNamespace(ns, urlPath string) bool {
+	normNS, cleanKey, ok := canonicalizeNSAndKey(ns, urlPath)
+	if !ok {
+		return false
+	}
+	ramKey := makeRAMKey(normNS, cleanKey)
+	if m.residentPool != nil && m.residentPool.Enabled() {
+		if _, exists := m.residentPool.Get(ramKey); exists {
+			return true
+		}
+	}
+	return m.ramEnabled.Load() && m.ramCache.Contains(ramKey)
+}
+
+// WarmSingleDiskItem loads a single already-cached disk asset into the RAM SLRU
+// Probationary segment without touching upstream networks or promoting Protected items,
+// returning the admitted CacheItem on success. Assets larger than maxBytes or
+// MaxDiskDirectReadSize are skipped.
+func (m *Manager) WarmSingleDiskItem(ns, urlPath string, maxBytes int64) (*CacheItem, bool) {
+	if m == nil || !m.ramEnabled.Load() {
+		return nil, false
+	}
+	if maxBytes <= 0 || maxBytes > MaxDiskDirectReadSize {
+		maxBytes = MaxDiskDirectReadSize
+	}
+	normNS, cleanKey, ok := canonicalizeNSAndKey(ns, urlPath)
+	if !ok {
+		return nil, false
+	}
+	ns = normNS
+	ramKey := makeRAMKey(ns, cleanKey)
+	if m.residentPool != nil && m.residentPool.Enabled() {
+		if _, exists := m.residentPool.Get(ramKey); exists {
+			return nil, false
+		}
+	}
+	if m.ramCache.Contains(ramKey) || m.isMissing(ramKey) {
+		return nil, false
+	}
+	if meta, hasMeta := m.getDiskMeta(ramKey); hasMeta && meta.size > maxBytes {
+		return nil, false
+	}
+
+	filePath, ok := m.resolvePathWithNamespace(ns, cleanKey)
+	if !ok {
+		return nil, false
+	}
+	loadKey := cleanKey
+	fi, err := os.Stat(filePath)
+	if (err != nil || fi.IsDir() || fi.Size() == 0) && ns == "gbf" {
+		if altKey, hasAlt := gbfFallbackCleanKey(cleanKey); hasAlt {
+			if altPath, okAlt := m.resolvePathWithNamespace("gbf", altKey); okAlt && altPath != "" {
+				if altFi, altErr := os.Stat(altPath); altErr == nil && !altFi.IsDir() && altFi.Size() > 0 {
+					filePath = altPath
+					fi = altFi
+					err = nil
+					loadKey = altKey
+				}
+			}
+		}
+	}
+	if err != nil || fi.IsDir() || fi.Size() == 0 || fi.Size() > maxBytes {
+		return nil, false
+	}
+
+	tok := m.acquireOpToken(ns, cleanKey)
+	item, err := m.loadAndValidateDiskItemWithToken(ns, loadKey, filePath, tok)
+	if err != nil || item == nil || len(item.Data) == 0 || item.Size > maxBytes {
+		return nil, false
+	}
+	item.Key = ramKey
+
+	isSharedHostsPath := ns != "gbf" || strings.HasPrefix(cleanKey, "hosts/")
+	m.persistMu.RLock()
+	shard := m.tokenShardByCanon(tok.canonKey)
+	shard.mu.Lock()
+	admitted := false
+	if isTokenValidLocked(shard, tok, m.generation) {
+		if !isSharedHostsPath || checkDiskFileOwnership(ns, cleanKey, filePath) {
+			if m.ramEnabled.Load() && !m.ramCache.Contains(ramKey) {
+				m.ramCache.SetProbation(ramKey, item)
+				admitted = true
+			}
+		}
+	}
+	shard.mu.Unlock()
+	m.persistMu.RUnlock()
+	if !admitted {
+		return nil, false
+	}
+	return item, true
+}
+
+// WarmSingleDiskItemToProbation loads a single already-cached disk asset into the RAM SLRU
+// Probationary segment without touching upstream networks or promoting Protected items.
+// Assets larger than maxBytes or MaxDiskDirectReadSize are skipped.
+func (m *Manager) WarmSingleDiskItemToProbation(ns, urlPath string, maxBytes int64) bool {
+	_, ok := m.WarmSingleDiskItem(ns, urlPath, maxBytes)
+	return ok
+}
+
 // TouchRAMWithNamespace touches the item in RAM cache, promoting it to Protected if it was in Probation.
 func (m *Manager) TouchRAMWithNamespace(ns, urlPath string) {
 	if !m.ramEnabled.Load() {
@@ -809,10 +1014,11 @@ func (m *Manager) loadDiskMetaWithStat(ns, cleanKey, filePath string, mtimeNano,
 		if etag == "" {
 			etag = fmt.Sprintf("\"%x-%x\"", mtimeNano/1e9, size)
 		}
+		ce := ensureEncodingFromBody(filePath, meta.contentEncoding)
 		return &CacheItem{
 			Key:             ramKey,
 			ContentType:     ct,
-			ContentEncoding: meta.contentEncoding,
+			ContentEncoding: ce,
 			ETag:            etag,
 			LastModified:    meta.lastModified,
 			Size:            size,
@@ -853,6 +1059,7 @@ func (m *Manager) loadDiskMetaWithStat(ns, cleanKey, filePath string, mtimeNano,
 	if etag == "" {
 		etag = fmt.Sprintf("\"%x-%x\"", mtimeNano/1e9, size)
 	}
+	ce := ensureEncodingFromBody(filePath, meta.ContentEncoding)
 
 	// Populate in-memory index for future fast lookups only if opToken is still valid
 	m.persistMu.RLock()
@@ -875,7 +1082,7 @@ func (m *Manager) loadDiskMetaWithStat(ns, cleanKey, filePath string, mtimeNano,
 		mtimeNano:       mtimeNano,
 		size:            size,
 		contentType:     contentType,
-		contentEncoding: meta.ContentEncoding,
+		contentEncoding: ce,
 		etag:            etag,
 		lastModified:    meta.LastModified,
 		exists:          true,
@@ -888,7 +1095,7 @@ func (m *Manager) loadDiskMetaWithStat(ns, cleanKey, filePath string, mtimeNano,
 	return &CacheItem{
 		Key:             ramKey,
 		ContentType:     contentType,
-		ContentEncoding: meta.ContentEncoding,
+		ContentEncoding: ce,
 		ETag:            etag,
 		LastModified:    meta.LastModified,
 		Size:            size,
@@ -1499,8 +1706,8 @@ func (m *Manager) loadAndValidateDiskItemWithToken(ns string, cleanKey string, f
 	contentType = resolveContentType(contentType, filePath)
 
 	validContent := false
-	if extVerified && len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-		// This file previously passed full Gzip stream + inner magic/HTML validation
+	if extVerified {
+		// This file previously passed full cache validation (IsValidCacheContent)
 		// and its physical size + mtimeNano still match the verified metadata.
 		validContent = !strings.Contains(strings.ToLower(contentType), "text/html")
 	} else {
@@ -1522,13 +1729,15 @@ func (m *Manager) loadAndValidateDiskItemWithToken(ns string, cleanKey string, f
 		etag = fmt.Sprintf("\"%x-%x\"", mtimeNano/1e9, size)
 	}
 
-	// Check gzip signature
-	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-		contentEncoding = "gzip"
-	} else if contentEncoding == "gzip" {
-		// Strip misleading gzip encoding from decompressed plaintext to prevent ERR_CONTENT_DECODING_FAILED
-		contentEncoding = ""
+	// Align the persisted encoding tag with the actual body. An entry whose bytes
+	// contradict its tag is treated as corrupt and evicted so a bad write can never
+	// keep serving an undecodable asset.
+	normalizedCE, ceOK := NormalizeContentEncoding(data, contentEncoding)
+	if !ceOK {
+		m.deleteDiskMeta(ramKey)
+		return nil, fmt.Errorf("cache entry encoding conflict: %s", filePath)
 	}
+	contentEncoding = normalizedCE
 
 	if needsIndexSave || !extVerified {
 		m.persistMu.RLock()
@@ -1691,6 +1900,93 @@ func getHeader(h map[string]string, key string) string {
 	return ""
 }
 
+// NormalizeContentEncoding aligns the declared Content-Encoding with the actual
+// body encoding so a cache entry can never pair compressed bytes with an empty or
+// mismatched tag. It inspects only the first 4 bytes (magic number) and never
+// decompresses, recompresses, or mutates the payload.
+//
+// The second return value is false when the body magic number contradicts a
+// non-empty declaration (for example a gzip stream declared as "br"). Callers must
+// refuse to cache such a response instead of persisting an undecodable entry.
+//
+// Recognized encodings are gzip (1f 8b) and zstd (28 b5 2f fd). Brotli has no
+// stable magic number and is therefore passed through unchanged; plaintext
+// declared as gzip keeps the historical "already decompressed" behavior.
+func NormalizeContentEncoding(data []byte, ce string) (string, bool) {
+	isGzip := len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b
+	isZstd := len(data) >= 4 && data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd
+
+	// Fast path: the common case (lowercase tag from upstream) needs no allocation.
+	switch {
+	case isGzip && (ce == "" || ce == "gzip"):
+		if ce == "" {
+			return "gzip", true
+		}
+		return ce, true
+	case isZstd && (ce == "" || ce == "zstd"):
+		if ce == "" {
+			return "zstd", true
+		}
+		return ce, true
+	case !isGzip && !isZstd && ce != "gzip":
+		return ce, true
+	}
+
+	norm := strings.ToLower(strings.TrimSpace(ce))
+	switch {
+	case isGzip:
+		if norm == "" {
+			return "gzip", true
+		}
+		if norm == "gzip" {
+			return norm, true
+		}
+		return norm, false
+	case isZstd:
+		if norm == "" {
+			return "zstd", true
+		}
+		if norm == "zstd" {
+			return norm, true
+		}
+		return norm, false
+	default:
+		if norm == "gzip" {
+			if looksLikePlaintext(data) {
+				// Already decompressed plaintext mislabeled as gzip.
+				return "", true
+			}
+			// Declared gzip but bytes are neither gzip nor plaintext: the tag cannot
+			// be trusted, so refuse to cache instead of serving an undecodable body.
+			return norm, false
+		}
+		return norm, true
+	}
+}
+
+// looksLikePlaintext reports whether the leading bytes look like an uncompressed
+// text asset. A single-byte check is not enough because a brotli stream can begin
+// with a printable byte (e.g. 0x21); instead we require at least 85% of the first
+// 32 bytes to be printable ASCII or whitespace, which real JS/CSS/JSON comfortably
+// satisfies while compressed streams do not.
+func looksLikePlaintext(data []byte) bool {
+	n := len(data)
+	if n == 0 {
+		return true
+	}
+	if n > 32 {
+		n = 32
+	}
+	printable := 0
+	for i := 0; i < n; i++ {
+		b := data[i]
+		if b == 0x09 || b == 0x0a || b == 0x0d || (b >= 0x20 && b <= 0x7e) {
+			printable++
+		}
+	}
+	return printable*100 >= n*85
+}
+
 func (m *Manager) saveRAMInternal(ns, urlPath string, headers map[string]string, data []byte, isProbation bool, validated bool) (*CacheItem, string, string, uint64, opToken, bool) {
 	m.persistMu.RLock()
 	defer m.persistMu.RUnlock()
@@ -1710,9 +2006,11 @@ func (m *Manager) saveRAMInternal(ns, urlPath string, headers map[string]string,
 		return nil, "", "", 0, opToken{}, false
 	}
 
-	ce := getHeader(headers, "content-encoding")
-	if !(len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b) && ce == "gzip" {
-		ce = ""
+	ce, ceOK := NormalizeContentEncoding(data, getHeader(headers, "content-encoding"))
+	if !ceOK {
+		// Body bytes contradict the declared Content-Encoding; caching this response
+		// would produce an undecodable entry (e.g. gzip bytes with no gzip tag).
+		return nil, "", "", 0, opToken{}, false
 	}
 	etag := getHeader(headers, "etag")
 	if etag == "" {
@@ -1946,13 +2244,14 @@ func (m *Manager) saveToDiskWithNSAndToken(ns, cleanKey, filePath string, header
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+	dir := filepath.Dir(filePath)
+	if err := m.ensureDirCached(dir); err != nil {
 		return false
 	}
 
-	ce := getHeader(headers, "content-encoding")
-	if !(len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b) && ce == "gzip" {
-		ce = ""
+	ce, ceOK := NormalizeContentEncoding(data, getHeader(headers, "content-encoding"))
+	if !ceOK {
+		return false
 	}
 	etag := getHeader(headers, "etag")
 	if etag == "" {
@@ -1966,11 +2265,19 @@ func (m *Manager) saveToDiskWithNSAndToken(ns, cleanKey, filePath string, header
 	seq := tmpFileSeq.Add(1)
 	tmpDataPath := fmt.Sprintf("%s.tmp.%d.%d.%d", filePath, pid, ts, seq)
 	if err := os.WriteFile(tmpDataPath, data, 0644); err != nil {
-		_ = os.Remove(tmpDataPath)
-		if ramKey != "" {
-			m.deleteDiskMeta(ramKey)
+		if os.IsNotExist(err) {
+			m.invalidateKnownDir(dir)
+			if mkErr := m.ensureDirCached(dir); mkErr == nil {
+				err = os.WriteFile(tmpDataPath, data, 0644)
+			}
 		}
-		return false
+		if err != nil {
+			_ = os.Remove(tmpDataPath)
+			if ramKey != "" {
+				m.deleteDiskMeta(ramKey)
+			}
+			return false
+		}
 	}
 
 	shard.mu.Lock()
@@ -2295,7 +2602,7 @@ func (m *Manager) CreateDiskTempFile(ns, urlPath string) (*os.File, string, uint
 	}
 
 	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := m.ensureDirCached(dir); err != nil {
 		return nil, "", 0, err
 	}
 
@@ -2305,6 +2612,12 @@ func (m *Manager) CreateDiskTempFile(ns, urlPath string) (*os.File, string, uint
 	tmpDataPath := fmt.Sprintf("%s.tmp.%d.%d.%d", filePath, pid, ts, seq)
 
 	f, err := os.OpenFile(tmpDataPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644)
+	if err != nil && os.IsNotExist(err) {
+		m.invalidateKnownDir(dir)
+		if mkErr := m.ensureDirCached(dir); mkErr == nil {
+			f, err = os.OpenFile(tmpDataPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644)
+		}
+	}
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -2613,6 +2926,81 @@ type SlimProgress struct {
 	Done         bool   `json:"done"`
 }
 
+// readRootHead reads at most n leading bytes of rel through the confined root,
+// returning whatever is available for short files.
+func readRootHead(root *os.Root, rel string, n int) ([]byte, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	read, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	return buf[:read], nil
+}
+
+// ensureEncodingFromBody backfills a missing Content-Encoding by reading only the
+// leading magic bytes. Metadata fast paths must never return an empty tag for a
+// compressed body, otherwise the proxy serves an undecodable stream. When the tag
+// is already present no file I/O happens.
+func ensureEncodingFromBody(filePath, ce string) string {
+	if ce != "" {
+		return ce
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return ce
+	}
+	defer f.Close()
+	var head [4]byte
+	n, err := io.ReadFull(f, head[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return ce
+	}
+	if n == 0 {
+		return ce
+	}
+	if norm, ok := NormalizeContentEncoding(head[:n], ce); ok {
+		return norm
+	}
+	return ce
+}
+
+// auditEncodingTag compares the persisted Content-Encoding tag with the body magic.
+// conflict=true means the body contradicts a non-empty tag and the entry must be
+// evicted; repairedCE!="" means the tag was missing or wrong while the body is
+// intact, and the .ext has been rewritten in place.
+func (m *Manager) auditEncodingTag(root *os.Root, rel, absPath string) (conflict bool, repairedCE string) {
+	head, err := readRootHead(root, rel, 32)
+	if err != nil || len(head) == 0 {
+		return false, ""
+	}
+	extBytes, err := root.ReadFile(rel + ".ext")
+	if err != nil {
+		return false, ""
+	}
+	meta, ok := parseExtFile(extBytes)
+	if !ok {
+		return false, ""
+	}
+	norm, ok := NormalizeContentEncoding(head, meta.ContentEncoding)
+	if !ok {
+		return true, ""
+	}
+	if norm != meta.ContentEncoding {
+		meta.ContentEncoding = norm
+		meta.AccessTime = time.Now().Unix()
+		if err := writeDiskExtFile(absPath, meta); err != nil {
+			return false, ""
+		}
+		return false, norm
+	}
+	return false, ""
+}
+
 func (m *Manager) AuditAndRepairWithProgress(progressCb func(p AuditProgress), cancelCh <-chan struct{}) map[string]interface{} {
 	if err := m.ValidateDestructiveCacheDir(); err != nil {
 		return map[string]interface{}{
@@ -2643,6 +3031,7 @@ func (m *Manager) AuditAndRepairWithProgress(progressCb func(p AuditProgress), c
 	scanned, corrupted, healthy, skipped := 0, 0, 0, 0
 	unverifiedCorrupted := 0
 	tempFilesRemoved := 0
+	encodingRepaired := 0
 	cancelled := false
 	emitProgress := func(done bool) {
 		if progressCb != nil {
@@ -2741,6 +3130,19 @@ func (m *Manager) AuditAndRepairWithProgress(progressCb func(p AuditProgress), c
 		}
 
 		isBad := walkInfo.Size() == 0 || !IsValidCacheFile(p, "", p)
+
+		// CE/body consistency is orthogonal to content corruption: a structurally
+		// valid asset can still carry a missing or contradictory Content-Encoding
+		// tag, which would be served as an undecodable stream. Enforce the same
+		// invariant here that the write and load paths enforce.
+		if !isBad {
+			if conflict, repairedCE := m.auditEncodingTag(root, rel, p); conflict {
+				isBad = true
+			} else if repairedCE != "" {
+				encodingRepaired++
+			}
+		}
+
 		if isBad {
 			m.persistMu.Lock()
 			shard, canonKey := m.tokenShardFor(ns, cleanKey)
@@ -2780,6 +3182,7 @@ func (m *Manager) AuditAndRepairWithProgress(progressCb func(p AuditProgress), c
 		"scanned": scanned, "healthy": healthy, "corrupted": corrupted,
 		"unverified_corrupted": unverifiedCorrupted,
 		"temp_files_removed":   tempFilesRemoved,
+		"encoding_repaired":    encodingRepaired,
 		"skipped":              skipped, "cancelled": cancelled, "ok": true,
 	}
 }
