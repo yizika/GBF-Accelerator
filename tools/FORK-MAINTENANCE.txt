@@ -5,7 +5,7 @@ upstream: git@github.com:Sagisawa/GBF-Accelerator.git
 
 main mirrors upstream. Do not put custom patches on main.
 codex/local-cache-safety is the maintained custom branch.
-codex/update-v2.6.0 integrates the upstream v2.6.0 tag.
+codex/update-v2.6.1 integrates the upstream v2.6.1 tag.
 The OPTIONS forwarding fix and macOS cache migration are part of this tag.
 The existing Windows root CA is reused. Leave asset_upstream_proxy empty when
 static assets and dynamic API calls should share the existing Clash upstream.
@@ -13,6 +13,9 @@ static assets and dynamic API calls should share the existing Clash upstream.
 Local patches to preserve:
 - Specifying an upstream proxy must not implicitly disable TLS verification.
 - Windows CA directory/key ACL protection and its regression test.
+- Reset an interrupted downstream HTTP/2 dynamic response stream instead of
+  completing it successfully after an upstream body read error. Never replay
+  the interrupted write request.
 - Optional passive-media cache import tool (not needed for a fresh cache).
 - Custom packaging and maintenance instructions.
 
