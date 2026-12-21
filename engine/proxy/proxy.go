@@ -78,6 +78,7 @@ type ProxyServer struct {
 	assetOverrideClient atomic.Pointer[http.Client]
 	upstreamProxy       atomic.Pointer[string]
 	dnsCache            *dnsCache
+	observations        *directObservations
 	passthroughTLSCache tls.ClientSessionCache
 	failover      *failoverManager
 	failoverNotifyFn func(title, message string)
@@ -644,7 +645,7 @@ func (s *ProxyServer) traceAsset(req *http.Request, peers *directPeers, telemetr
 				s.stats.RecordConnReuse(info.Reused)
 			}
 			if peers != nil {
-				peers.record(info.Conn)
+				peers.gotConn(req, info)
 			}
 		},
 	}
@@ -735,7 +736,7 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Cli
 				s.stats.RecordConnReuse(info.Reused)
 			}
 			if peers != nil {
-				peers.record(info.Conn)
+				peers.gotConn(req, info)
 			}
 			if onGotConn != nil {
 				onGotConn(info.Reused)
@@ -2066,11 +2067,13 @@ func (s *ProxyServer) forwardPlainProxy(conn net.Conn, req *http.Request) bool {
 		if isGet {
 			tracker = s.startInFlightWatch(route, trial)
 		}
-		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(upReq, apiClient, func(reused bool) {
+		observedReq, sample := s.observeDirect(upReq, apiClient)
+		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(observedReq, apiClient, func(reused bool) {
 			reqReused = reused
 		})
 		attemptStart := time.Now()
 		resp, fetchErr = apiClient.Do(tracedReq)
+		sample.finish(s, resp, fetchErr)
 
 		if fetchErr != nil || resp == nil {
 			lastAttemptElapsed := time.Since(attemptStart)
@@ -4468,11 +4471,13 @@ func (s *ProxyServer) handleDynamicAPI(w io.Writer, req *http.Request, targetHos
 		if isGet {
 			tracker = s.startInFlightWatch(route, trial)
 		}
-		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(upReq, apiClient, func(reused bool) {
+		observedReq, sample := s.observeDirect(upReq, apiClient)
+		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(observedReq, apiClient, func(reused bool) {
 			reqReused = reused
 		})
 		attemptStart := time.Now()
 		resp, fetchErr = apiClient.Do(tracedReq)
+		sample.finish(s, resp, fetchErr)
 
 		if fetchErr != nil || resp == nil {
 			lastAttemptElapsed := time.Since(attemptStart)

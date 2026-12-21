@@ -39,25 +39,28 @@ func (s *ProxyServer) directPeersFor(client *http.Client) *directPeers {
 
 func (s *ProxyServer) doAssetRequest(client *http.Client, req *http.Request) (*http.Response, error) {
 	if peers := s.directPeersFor(client); peers != nil {
-		return client.Do(s.traceAsset(req, peers, s.telemetryEnabled()))
+		observedReq, sample := s.observeDirect(req, client)
+		resp, err := client.Do(s.traceAsset(observedReq, peers, s.telemetryEnabled()))
+		sample.finish(s, resp, err)
+		return resp, err
 	}
 	return client.Do(s.tracedRequest(req))
 }
 
 // GotConn covers both new and reused connections. The TLS name follows the
 // actual connection even when an asset redirects to a different host.
-func (p *directPeers) record(conn net.Conn) {
+func (p *directPeers) record(conn net.Conn) DirectPeer {
 	tlsConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
 	if !ok {
-		return
+		return DirectPeer{}
 	}
 	remote, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok || remote == nil {
-		return
+		return DirectPeer{}
 	}
 	ip := remote.AddrPort().Addr().Unmap()
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() {
-		return
+		return DirectPeer{}
 	}
 	host := strings.TrimSuffix(strings.ToLower(tlsConn.ConnectionState().ServerName), ".")
 	var list *[]DirectPeer
@@ -67,7 +70,7 @@ func (p *directPeers) record(conn net.Conn) {
 	case isGBFAkamaiNormalized(host):
 		list = &p.assets
 	default:
-		return
+		return DirectPeer{}
 	}
 
 	p.mu.Lock()
@@ -85,6 +88,7 @@ func (p *directPeers) record(conn net.Conn) {
 	copy(peers[1:i+1], peers[:i])
 	peers[0] = DirectPeer{Host: host, IP: ip, LastSeen: time.Now()}
 	*list = peers
+	return peers[0]
 }
 
 // DirectPeers returns independent snapshots in most-recently-used order.

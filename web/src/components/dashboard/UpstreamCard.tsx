@@ -388,7 +388,7 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
             disabled={Boolean(loadingAction)}
           >
             {isDirect && status?.direct_mode && status.proxy_running && status.direct_peers && (
-              <DirectPeers peers={status.direct_peers} />
+              <DirectPeers peers={status.direct_peers} observing={status.observation_enabled} storageError={status.observation_storage_error} />
             )}
           </SettingToggleRow>
 

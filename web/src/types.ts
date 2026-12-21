@@ -5,6 +5,31 @@ export interface DirectPeer {
   last_seen: string;
 }
 
+export type ObservationWindow = '10m' | '48h' | '7d'
+
+export interface ObservationRow extends DirectPeer {
+  game: boolean;
+  method: 'GET' | 'HEAD' | 'POST';
+  setup_ms: number;
+  new_count: number;
+  new_ms: number;
+  reused_count: number;
+  reused_ms: number;
+  reused_p95_ms: number;
+  failures: number;
+  preferred: boolean;
+}
+
+export interface ObservationReport {
+  enabled: boolean;
+  storage_error: boolean;
+  truncated: boolean;
+  minutes: number;
+  generated: string;
+  since: string | null;
+  rows: ObservationRow[];
+}
+
 export interface RuntimeStatus {
   version: string;
   language?: string;
@@ -19,6 +44,8 @@ export interface RuntimeStatus {
   effective_asset_upstream_proxy?: string;
   direct_mode: boolean;
   direct_peers?: { game: DirectPeer[]; assets: DirectPeer[] } | null;
+  observation_enabled?: boolean;
+  observation_storage_error?: boolean;
   allow_lan: boolean;
   lan_ip?: string | null;
   ca_installed?: boolean;

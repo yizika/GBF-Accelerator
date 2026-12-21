@@ -1,5 +1,7 @@
 import {
   RuntimeStatus,
+  ObservationReport,
+  ObservationWindow,
   TelemetrySummary,
   CacheStats,
   PrefetchStatus,
@@ -52,6 +54,23 @@ export async function repairHealth(params?: { code?: string; all?: boolean }): P
 
 export async function fetchStatus(): Promise<RuntimeStatus> {
   const res = await fetch(`${BASE}/api/status`)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json()
+}
+
+export function observationUrl(period: ObservationWindow) {
+  return `${BASE}/api/direct/observations?window=${period}`
+}
+
+export async function directObservations(period: ObservationWindow, enabled?: boolean, signal?: AbortSignal): Promise<ObservationReport> {
+  const res = await fetch(observationUrl(period), {
+    signal,
+    ...(enabled === undefined ? {} : {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    }),
+  })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.json()
 }

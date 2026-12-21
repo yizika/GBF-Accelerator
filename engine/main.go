@@ -309,6 +309,8 @@ func main() {
 
 	// 6. Initialize Core Proxy
 	proxySrv := proxy.NewProxyServer(cfgMgr, certMgr, cacheMgr, stats)
+	closeObservations := proxySrv.StartDirectObservations(baseDir)
+	defer closeObservations()
 	notifier := &failoverNotifier{}
 	proxySrv.SetFailoverNotifyFunc(notifier.Notify)
 

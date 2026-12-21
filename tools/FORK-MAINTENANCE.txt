@@ -20,6 +20,10 @@ Local patches to preserve:
 - Recent direct IPs for game and asset connections. Observe actual HTTPS
   connections (including reuse) without resolving names again, changing routing
   or recording URLs. Only the loopback dashboard receives the in-memory list.
+- Direct timing history for foreground traffic only. Keep direct-observations.json
+  local and out of packages. The dashboard can export a summary and pause recording.
+  Historical comparisons must never change routing or cause extra game requests.
+  Keep the API replay guard, prefetch exclusion and cache hit tests intact.
 - Custom packaging and maintenance instructions.
 
 Offline region data
@@ -49,6 +53,7 @@ Update procedure (replace the version/branch names as needed):
 10. Review the diff, commit generated files and docs, then fast-forward the maintained branch.
 11. Push maintained and integration branches to origin, never to upstream.
 12. Build with tools/Build-LocalTrial.ps1 (Go on PATH, or -GoExecutable <absolute path>).
+    Add -DirectTrial for a new direct-mode trial. The default build uses Clash.
     This runs frontend tests/build, embeds assets, and creates a fresh package directory.
     It never terminates a running accelerator or packages local certificates/cache.
 

@@ -460,6 +460,9 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 			c.handleStatus(w, req)
 			return
 		}
+	case "/api/direct/observations":
+		c.handleDirectObservations(w, req)
+		return
 	case "/api/config":
 		if req.Method == http.MethodGet {
 			c.handleGetConfig(w, req)
@@ -955,6 +958,8 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		"effective_asset_upstream_proxy": cfg.GetEffectiveAssetUpstreamProxy(),
 		"direct_mode":                    cfg.DirectMode,
 		"direct_peers":                   directPeers,
+		"observation_enabled":            c.proxySrv != nil && c.proxySrv.ObservationEnabled(),
+		"observation_storage_error":      c.proxySrv != nil && c.proxySrv.ObservationStorageError(),
 		"allow_lan":                  cfg.AllowLAN,
 		"lan_ip":                     lanIP,
 		"system_proxy_enabled":       sysproxy.IsPACProxyEnabled(cfg.ListenPort),

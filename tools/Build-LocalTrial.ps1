@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$GoExecutable = 'go')
+param([string]$GoExecutable = 'go', [switch]$DirectTrial)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'engine'
@@ -50,7 +50,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Import-ACGPCache.ps1') -Destina
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'local-trial-guide.txt') -Destination (Join-Path $package 'Trial-Guide.txt')
 $config = @{
     listen_host='127.0.0.1'; listen_port=8124; control_port=8125; allow_lan=$false
-    upstream_proxy='http://127.0.0.1:7897'; direct_mode=$false; verify_upstream_tls=$true
+    upstream_proxy='http://127.0.0.1:7897'; direct_mode=[bool]$DirectTrial; verify_upstream_tls=$true
     shimakaze_mode=$false; auto_system_proxy=$false; auto_start=$false
     auto_check_update=$false; clean_zombies=$false; cache_dir='cache/gbf/https'; enable_prefetch=$true
 }
@@ -69,7 +69,7 @@ try {
     $dirty = $dirty -or [bool]$untracked
     $compiler = & $go version
 } finally { Pop-Location }
-$metadata = "Custom build based on upstream $version`nBranch: $branch`nCommit: $revision`nWorktree changes: $([bool]$dirty)`nCompiler: $compiler`nThis package retains local safety patches. Official auto-update replaces these patches.`n"
+$metadata = "Custom build based on upstream $version`nBranch: $branch`nCommit: $revision`nWorktree changes: $([bool]$dirty)`nCompiler: $compiler`nDirect mode in bundled config: $([bool]$DirectTrial)`nThis package retains local safety patches. Official auto-update replaces these patches.`n"
 [IO.File]::WriteAllText((Join-Path $package 'BUILD-INFO.txt'), $metadata, $utf8)
 $zip = Join-Path $output ('GBF_Accelerator_v' + $version + '_GUI.zip')
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip

@@ -4,6 +4,7 @@ import type { DirectPeer, RuntimeStatus } from '../../types'
 import { Badge } from '../common/Badge'
 import { InsetPanel } from '../common/Card'
 import { InfoTip } from '../common/InfoTip'
+import { ObservationPanel } from './ObservationPanel'
 
 function PeerAddress({ peer }: { peer: DirectPeer }) {
   const { t } = useI18n()
@@ -58,7 +59,11 @@ function PeerRow({ peers, game }: { peers: DirectPeer[]; game: boolean }) {
   )
 }
 
-export function DirectPeers({ peers }: { peers: NonNullable<RuntimeStatus['direct_peers']> }) {
+export function DirectPeers({ peers, observing, storageError }: {
+  peers: NonNullable<RuntimeStatus['direct_peers']>
+  observing?: boolean
+  storageError?: boolean
+}) {
   const { t } = useI18n()
   return (
     <InsetPanel className="text-xs text-label-secondary !py-2">
@@ -79,6 +84,9 @@ export function DirectPeers({ peers }: { peers: NonNullable<RuntimeStatus['direc
       <div className="hairline-t">
         <PeerRow peers={peers.assets} game={false} />
       </div>
+      {observing !== undefined && (
+        <ObservationPanel peers={peers} enabled={observing} storageError={storageError} />
+      )}
     </InsetPanel>
   )
 }

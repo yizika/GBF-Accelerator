@@ -17,6 +17,9 @@ bin/
 # Local user configurations & certs generated at runtime
 /certs/
 config.json
+direct-observations.json
+.observations-*.tmp
+GBF-observations-*.json
 /cache/
 *.log
 stdout.log
