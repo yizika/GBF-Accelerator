@@ -40,6 +40,7 @@ type upstreamClients struct {
 	api   *http.Client
 	asset *http.Client
 	proxy string
+	peers *directPeers
 }
 
 func (u *upstreamClients) closeIdle() {
@@ -285,6 +286,14 @@ func (s *ProxyServer) updateClients(c *config.Config) {
 	}
 
 	newPrimary := buildUpstreamClientsWithDialer(c, primaryProxy, s.directDialContext)
+	if c.DirectMode {
+		// Keep observations across unrelated settings changes, never across a proxy session.
+		if oldPrimary != nil && oldPrimary.peers != nil {
+			newPrimary.peers = oldPrimary.peers
+		} else {
+			newPrimary.peers = &directPeers{}
+		}
+	}
 	var newBackup *upstreamClients
 	if backupProxy != "" {
 		newBackup = buildUpstreamClientsWithDialer(c, backupProxy, s.directDialContext)
@@ -622,21 +631,20 @@ func (s *ProxyServer) telemetryEnabled() bool {
 }
 
 func (s *ProxyServer) tracedRequest(req *http.Request) *http.Request {
-	if !s.telemetryEnabled() {
-		return req
-	}
-	return s.tracedRequestWithCallback(req, nil)
+	return s.traceAsset(req, nil, s.telemetryEnabled())
 }
 
-func (s *ProxyServer) tracedRequestWithCallback(req *http.Request, onGotConn func(reused bool)) *http.Request {
-	if !s.telemetryEnabled() {
+func (s *ProxyServer) traceAsset(req *http.Request, peers *directPeers, telemetry bool) *http.Request {
+	if !telemetry && peers == nil {
 		return req
 	}
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			s.stats.RecordConnReuse(info.Reused)
-			if onGotConn != nil {
-				onGotConn(info.Reused)
+			if telemetry {
+				s.stats.RecordConnReuse(info.Reused)
+			}
+			if peers != nil {
+				peers.record(info.Conn)
 			}
 		},
 	}
@@ -698,7 +706,8 @@ func newUpstreamAPIRequest(ctx context.Context, origReq *http.Request, upURL str
 	return upReq, nil
 }
 
-func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, onGotConn func(reused bool)) (*http.Request, context.CancelCauseFunc) {
+func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Client, onGotConn func(reused bool)) (*http.Request, context.CancelCauseFunc) {
+	peers := s.directPeersFor(client)
 	req.GetBody = nil
 	attemptCtx, cancelAttempt := context.WithCancelCause(req.Context())
 	var proxyCalls atomic.Int32
@@ -724,6 +733,9 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, onGotConn func(r
 			}
 			if s.telemetryEnabled() {
 				s.stats.RecordConnReuse(info.Reused)
+			}
+			if peers != nil {
+				peers.record(info.Conn)
 			}
 			if onGotConn != nil {
 				onGotConn(info.Reused)
@@ -2054,7 +2066,7 @@ func (s *ProxyServer) forwardPlainProxy(conn net.Conn, req *http.Request) bool {
 		if isGet {
 			tracker = s.startInFlightWatch(route, trial)
 		}
-		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(upReq, func(reused bool) {
+		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(upReq, apiClient, func(reused bool) {
 			reqReused = reused
 		})
 		attemptStart := time.Now()
@@ -2594,7 +2606,7 @@ func (s *ProxyServer) serveStaticAssetCore(w io.Writer, req *http.Request, targe
 		assetClient, route, trial := s.getAssetClientForRequest(req.Method)
 		tracker := s.startInFlightWatch(route, trial)
 		fetchStart := time.Now()
-		resp, err := assetClient.Do(s.tracedRequest(upReq))
+		resp, err := s.doAssetRequest(assetClient, upReq)
 		headerElapsed := time.Since(fetchStart)
 		if err == nil && resp != nil && s.telemetryEnabled() {
 			s.stats.RecordProtocol(resp.Proto)
@@ -3140,7 +3152,7 @@ func (s *ProxyServer) handleStaticAssetHeadMiss(w io.Writer, req *http.Request, 
 		assetClient, route, trial := s.getAssetClientForRequest(req.Method)
 		tracker := s.startInFlightWatch(route, trial)
 		fetchStart := time.Now()
-		resp, fetchErr := assetClient.Do(s.tracedRequest(upReq))
+		resp, fetchErr := s.doAssetRequest(assetClient, upReq)
 		headerElapsed := time.Since(fetchStart)
 		if fetchErr == nil && resp != nil && s.telemetryEnabled() {
 			s.stats.RecordProtocol(resp.Proto)
@@ -3412,7 +3424,7 @@ func (s *ProxyServer) serveStaticAssetFollowerFallback(w io.Writer, req *http.Re
 	assetClient, route, trial := s.getAssetClientForRequest(req.Method)
 	tracker := s.startInFlightWatch(route, trial)
 	fetchStart := time.Now()
-	resp, fetchErr := assetClient.Do(s.tracedRequest(upReq))
+	resp, fetchErr := s.doAssetRequest(assetClient, upReq)
 	headerElapsed := time.Since(fetchStart)
 
 	var finishOnce sync.Once
@@ -3758,7 +3770,7 @@ func (s *ProxyServer) handleStaticRangeFromUpstream(w io.Writer, req *http.Reque
 	assetClient, route, trial := s.getAssetClientForRequest(req.Method)
 	tracker := s.startInFlightWatch(route, trial)
 	fetchStart := time.Now()
-	resp, fetchErr := assetClient.Do(s.tracedRequest(upReq))
+	resp, fetchErr := s.doAssetRequest(assetClient, upReq)
 	headerElapsed := time.Since(fetchStart)
 	if fetchErr == nil && resp != nil && s.telemetryEnabled() {
 		s.stats.RecordProtocol(resp.Proto)
@@ -4456,7 +4468,7 @@ func (s *ProxyServer) handleDynamicAPI(w io.Writer, req *http.Request, targetHos
 		if isGet {
 			tracker = s.startInFlightWatch(route, trial)
 		}
-		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(upReq, func(reused bool) {
+		tracedReq, cancelAttempt := s.prepareAPIRequestTrace(upReq, apiClient, func(reused bool) {
 			reqReused = reused
 		})
 		attemptStart := time.Now()

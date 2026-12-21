@@ -931,6 +931,14 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		sysproxyConflict = sysproxy.CheckProxyConflict(cfg.ListenPort)
 	}
 
+	var directPeers map[string][]directPeerStatus
+	if cfg.DirectMode && proxyRunning {
+		game, assets := c.proxySrv.DirectPeers()
+		directPeers = map[string][]directPeerStatus{
+			"game": directPeerList(game), "assets": directPeerList(assets),
+		}
+	}
+
 	return map[string]interface{}{
 		"pid":                        os.Getpid(),
 		"version":                    config.AppVersion,
@@ -946,6 +954,7 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		"asset_upstream_proxy":           cfg.AssetUpstreamProxy,
 		"effective_asset_upstream_proxy": cfg.GetEffectiveAssetUpstreamProxy(),
 		"direct_mode":                    cfg.DirectMode,
+		"direct_peers":                   directPeers,
 		"allow_lan":                  cfg.AllowLAN,
 		"lan_ip":                     lanIP,
 		"system_proxy_enabled":       sysproxy.IsPACProxyEnabled(cfg.ListenPort),

@@ -1,3 +1,10 @@
+export interface DirectPeer {
+  host: string;
+  ip: string;
+  region: 'HK' | 'JP' | '';
+  last_seen: string;
+}
+
 export interface RuntimeStatus {
   version: string;
   language?: string;
@@ -11,6 +18,7 @@ export interface RuntimeStatus {
   asset_upstream_proxy?: string;
   effective_asset_upstream_proxy?: string;
   direct_mode: boolean;
+  direct_peers?: { game: DirectPeer[]; assets: DirectPeer[] } | null;
   allow_lan: boolean;
   lan_ip?: string | null;
   ca_installed?: boolean;

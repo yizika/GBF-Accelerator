@@ -10,6 +10,17 @@ Windows 本地定制版（基于 2.6.1，维护分支 codex/local-cache-safety�
    原有 JSON 元数据中的验证标记会清除，供程序重新校验。
 4. 合入 v2.6.1 的缓存压缩编码一致性修复、动态 API 流式传输和控制台页眉改进。
    补充 HTTP/2 动态响应截断时的流重置处理及回归测试。升级可以沿用已有根证书。
+5. 直连模式下，在「上游代理与网络链路」的「最近直连」查看实际使用的 IP。
+   点击游戏主站或静态资源可查看域名、最近使用时间和每类最近 4 个 IP。
+   命中本地缓存时没有上游连接，静态资源可能显示「等待下载」。
+   这些记录只保存在内存中，退出程序或关闭直连模式后清空。无需更改 DNS 或 Clash。
+
+地区估算
+根据 IP 离线估算接入节点地区，仅标注香港和日本。其他地址显示「未识别」。
+IP 地区可能有误，无法据此判断游戏源站位置。程序不会向查询服务发送地址。
+数据由 DB-IP 提供，取自 2026 年 12 月的 DB-IP Country Lite，仅保留 HK、JP 地址段并压缩。
+https://db-ip.com/db/download/ip-to-country-lite
+授权协议 CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
 
 从之前的定制版升级
 先通过托盘菜单退出旧程序，备份旧 GBF_Accelerator.exe，再仅替换这个 exe。
@@ -34,12 +45,9 @@ ZeroOmega PAC 地址和 Clash 上游配置不需要改。无需迁移旧 ACGP �
    不要分享 certs/ca.key。包内不包含任何用户证书、私钥或旧缓存。
 
 验证
-全量 go test -count=1 ./...、go vet ./... 通过。
-新增 Windows ACL 修复测试和迁移工具测试通过。
+Windows 全量 go test -count=1 ./...、go vet ./... 和 go test -race -count=1 ./... 通过。
+前端单测 102 项通过，构建并同步了嵌入页面。
 Windows/amd64、Linux/amd64、Darwin/amd64、Darwin/arm64 编译通过。
-隔离进程启动、控制接口、嵌入页面 HTTP 200、CLI 保持 TLS 校验已验证。
-Race detector 未执行：环境缺少 gcc/CGO 工具链。
+Windows 隔离进程已验证公开 HTTPS 请求、静态缓存命中和直连面板的展开显示。
 没有登录游戏实测，没有验证 macOS/Linux 实机运行，没有声明账号安全保证。
-构建时重新测试、生成并同步上游 v2.6.1 的嵌入页面。
 远端 CI 结果应以 GitHub Actions 对应提交实际运行结果为准。
-游戏实测和视觉烟测以本次交付记录为准。

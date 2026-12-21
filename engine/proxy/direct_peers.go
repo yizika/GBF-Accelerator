@@ -1,0 +1,100 @@
+package proxy
+
+import (
+	"crypto/tls"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// DirectPeer is a destination actually used by a GBF HTTPS request. No URL,
+// request header or client address is retained.
+type DirectPeer struct {
+	Host     string
+	IP       netip.Addr
+	LastSeen time.Time
+}
+
+const peerLimit = 4
+
+type directPeers struct {
+	mu     sync.Mutex
+	game   []DirectPeer
+	assets []DirectPeer
+}
+
+// Associate the trace with the selected client, not a later config snapshot.
+// A late GotConn from a retired transport cannot populate a new session.
+func (s *ProxyServer) directPeersFor(client *http.Client) *directPeers {
+	pair := s.primaryClient.Load()
+	if pair == nil || client == nil || (client != pair.api && client != pair.asset) {
+		return nil
+	}
+	return pair.peers
+}
+
+func (s *ProxyServer) doAssetRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	if peers := s.directPeersFor(client); peers != nil {
+		return client.Do(s.traceAsset(req, peers, s.telemetryEnabled()))
+	}
+	return client.Do(s.tracedRequest(req))
+}
+
+// GotConn covers both new and reused connections. The TLS name follows the
+// actual connection even when an asset redirects to a different host.
+func (p *directPeers) record(conn net.Conn) {
+	tlsConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
+	if !ok {
+		return
+	}
+	remote, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok || remote == nil {
+		return
+	}
+	ip := remote.AddrPort().Addr().Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() {
+		return
+	}
+	host := strings.TrimSuffix(strings.ToLower(tlsConn.ConnectionState().ServerName), ".")
+	var list *[]DirectPeer
+	switch {
+	case host == "game.granbluefantasy.jp":
+		list = &p.game
+	case isGBFAkamaiNormalized(host):
+		list = &p.assets
+	default:
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	peers := *list
+	i := 0
+	for i < len(peers) && peers[i].IP != ip {
+		i++
+	}
+	if i == peerLimit {
+		i--
+	} else if i == len(peers) {
+		peers = append(peers, DirectPeer{})
+	}
+	copy(peers[1:i+1], peers[:i])
+	peers[0] = DirectPeer{Host: host, IP: ip, LastSeen: time.Now()}
+	*list = peers
+}
+
+// DirectPeers returns independent snapshots in most-recently-used order.
+func (s *ProxyServer) DirectPeers() (game, assets []DirectPeer) {
+	pair := s.primaryClient.Load()
+	if pair == nil || pair.peers == nil {
+		return nil, nil
+	}
+	p := pair.peers
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.game), slices.Clone(p.assets)
+}

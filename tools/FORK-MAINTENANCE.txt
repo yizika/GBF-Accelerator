@@ -17,7 +17,23 @@ Local patches to preserve:
   completing it successfully after an upstream body read error. Never replay
   the interrupted write request.
 - Optional passive-media cache import tool (not needed for a fresh cache).
+- Recent direct IPs for game and asset connections. Observe actual HTTPS
+  connections (including reuse) without resolving names again, changing routing
+  or recording URLs. Only the loopback dashboard receives the in-memory list.
 - Custom packaging and maintenance instructions.
+
+Offline region data
+DB-IP Country Lite, December 2026, https://db-ip.com/db/download/ip-to-country-lite
+CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+The embedded table contains only the HK and JP ranges, filtered and recompressed.
+Results are approximate and cannot establish the location of the game origin.
+To refresh, download the compressed Country Lite CSV and check the publisher's
+digest for the uncompressed CSV. Run from the repository root in PowerShell:
+  .\tools\Update-DirectRegions.ps1 -Database .\dbip-country-lite-2026-12.csv.gz -CsvSHA1 54e57bdfda449e0be2dc91c3331e1a6aa6f5d7ac
+Use the new filename and digest for later releases. Update the date and attribution
+here, in tools/local-trial-guide.txt and engine/control/direct_regions.go.
+Rerun the tests and review the generated table before committing. Keep the DB-IP
+link visible on the panel. No runtime download or external IP lookup is needed.
 
 Update procedure (replace the version/branch names as needed):
 1. Confirm git status is clean; commit local work before updating.

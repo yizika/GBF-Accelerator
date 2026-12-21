@@ -7,6 +7,7 @@ import { Badge } from '../common/Badge'
 import { Button } from '../common/Button'
 import { SettingToggleRow, ToggleSwitch } from '../common/ToggleSwitch'
 import { InfoTip } from '../common/InfoTip'
+import { DirectPeers } from './DirectPeers'
 
 export interface UpstreamCardProps {
   status: RuntimeStatus | null
@@ -385,7 +386,11 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
             checked={isDirect}
             onChange={onToggleDirect}
             disabled={Boolean(loadingAction)}
-          />
+          >
+            {isDirect && status?.direct_mode && status.proxy_running && status.direct_peers && (
+              <DirectPeers peers={status.direct_peers} />
+            )}
+          </SettingToggleRow>
 
           <SettingToggleRow
             label={t('cards.upstream.shimakazeShort')}

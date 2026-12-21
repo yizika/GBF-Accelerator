@@ -1026,7 +1026,9 @@ func (pe *PrefetchEngine) processFetchItem(item prefetchItem) {
 		req.Header.Set("Accept-Encoding", "gzip")
 		req.Host = item.host
 
-		resp, err := pe.srv.getAssetClient().Do(req)
+		client := pe.srv.getAssetClient()
+		// Preserve the existing foreground-only connection reuse counters.
+		resp, err := client.Do(pe.srv.traceAsset(req, pe.srv.directPeersFor(client), false))
 		if err != nil || resp.StatusCode != http.StatusOK {
 			if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
 				pe.deadFilter.Add(item.host, cleanPath)
