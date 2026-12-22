@@ -36,7 +36,13 @@ try {
     $env:CGO_ENABLED = '0'
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
-    & $go build -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path $package 'GBF_Accelerator.exe') .
+    $ldflags = '-s -w -H=windowsgui'
+    if ($version -eq '2.6.2') {
+        # Match release.yml. Both official v2.6.2 release assets have this SHA-256 and size.
+        $ldflags += ' -X gbf-proxy/patcher.CanonicalModuleSHA256=9cb757e5e70dce2b7d88a9affd55a44f4740e417fca77e1d2f76b1c10004eabd'
+        $ldflags += ' -X gbf-proxy/patcher.CanonicalModuleSize=5369024 -X gbf-proxy/patcher.AssetsTag=v2.6.2'
+    }
+    & $go build -trimpath -ldflags $ldflags -o (Join-Path $package 'GBF_Accelerator.exe') .
     if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
 } finally {
     Pop-Location

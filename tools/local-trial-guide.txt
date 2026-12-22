@@ -1,4 +1,4 @@
-Windows 本地定制版（基于 2.6.1，维护分支 codex/local-cache-safety）
+Windows 本地定制版（基于 2.6.2，维护分支 codex/local-cache-safety）
 
 修改内容
 1. 指定 --upstream-proxy 不再隐式关闭上游 TLS 校验。
@@ -15,6 +15,9 @@ Windows 本地定制版（基于 2.6.1，维护分支 codex/local-cache-safety�
    命中本地缓存时没有上游连接，静态资源可能显示「等待下载」。
    最近 4 个地址只保存在内存中，退出程序或关闭直连模式后清空。
 6. 「最近直连」下方新增「选址观察」。直连时默认记录，历史统计可以跨重启查看。
+7. 合入 v2.6.2 的 304 缓存优化和缓存目录检查。在「加速效能与网络态势」打开
+   「诊断详情」，可以分别查看本地缓存、DNS、TCP、TLS 和首字节等待耗时。
+   「诊断详情」按需刷新。「选址观察」仍按实际 IP 记录前台直连请求，不会自动切换线路。
 
 观察两天后怎么看
 1. 保持直连模式，正常游玩即可。控制台无需一直打开。
@@ -44,7 +47,8 @@ https://db-ip.com/db/download/ip-to-country-lite
 
 从之前的定制版升级
 先通过托盘菜单退出旧程序，备份旧 GBF_Accelerator.exe，再仅替换这个 exe。
-保留原目录的 config.json、certs/ 和 cache/，不要覆盖成包内的新用户默认配置。
+保留原目录的 config.json、certs/、cache/ 和 direct-observations.json。
+包内的默认配置仅用于新安装，升级时请沿用原配置。
 ZeroOmega PAC 地址和 Clash 上游配置不需要改。无需迁移旧 ACGP 缓存。
 如需回退，退出后恢复备份的 exe。不要通过官方二进制更新覆盖本地安全补丁。
 
@@ -67,9 +71,9 @@ ZeroOmega PAC 地址和 Clash 上游配置不需要改。无需迁移旧 ACGP �
 
 验证
 Windows 全量 go test -count=1 ./...、go vet ./... 和 go test -race -count=1 ./... 通过。
-前端单测 108 项通过，构建并同步了嵌入页面。
+前端单测 116 项通过，构建并同步了嵌入页面。
 Windows/amd64、Linux/amd64、Darwin/amd64、Darwin/arm64 编译通过。
-Windows 隔离进程已验证公开 HTTPS 请求、静态缓存命中、观察面板和历史数据重载。
+Windows 隔离进程已验证选址观察、诊断详情和历史数据重载。
 跨天统计使用测试样本验证，试用包不含这些样本。
 没有登录游戏实测，没有验证 macOS/Linux 实机运行，没有声明账号安全保证。
 远端 CI 结果应以 GitHub Actions 对应提交实际运行结果为准。

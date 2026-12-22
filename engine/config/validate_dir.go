@@ -19,6 +19,7 @@ const (
 	ErrCodeUserProtectedDir  = "ERR_USER_PROTECTED_DIRECTORY"
 	ErrCodeAncestorProtected = "ERR_ANCESTOR_PROTECTED_DIRECTORY"
 	ErrCodeInvalidPath       = "ERR_INVALID_PATH"
+	ErrCodeNotWritable       = "ERR_DIRECTORY_NOT_WRITABLE"
 )
 
 // CacheDirValidationError is a structured error returned when a candidate
@@ -123,15 +124,55 @@ func isSubpath(p, parent string) bool {
 	return p == parent || strings.HasPrefix(p, parent+"/")
 }
 
+func isAtOrDirectChildOf(p, parent string) bool {
+	if p == parent {
+		return true
+	}
+	if !strings.HasPrefix(p, parent+"/") {
+		return false
+	}
+	return !strings.Contains(p[len(parent)+1:], "/")
+}
+
+func isDarwinAppBundleContents(p string) bool {
+	const prefix = "/applications/"
+	if !strings.HasPrefix(p, prefix) {
+		return false
+	}
+	rest := p[len(prefix):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return false
+	}
+	bundle := rest[:slash]
+	if !strings.HasSuffix(bundle, ".app") {
+		return false
+	}
+	sub := rest[slash+1:]
+	return sub == "contents" || strings.HasPrefix(sub, "contents/")
+}
+
 func isDriveRoot(norm string) bool {
 	return (len(norm) == 2 || (len(norm) == 3 && norm[2] == '/')) && norm[1] == ':' && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z'))
 }
 
 var (
-	winSystemDirs       = []string{"windows", "program files", "program files (x86)", "programdata", "recovery", "$recycle.bin", "system volume information"}
-	unixStrictSysDirs   = []string{"/bin", "/sbin", "/usr", "/etc", "/dev", "/proc", "/sys", "/private/etc", "/system", "/library", "/applications"}
-	unixAllowSubSys     = []string{"/var", "/tmp", "/private/var", "/private/tmp", "/private", "/users", "/home", "/volumes", "/mnt", "/media"}
-	standardUserFolders = []string{"desktop", "downloads", "documents", "pictures", "music", "videos", "movies"}
+	winSystemDirs = []string{
+		"windows", "recovery", "$recycle.bin", "system volume information",
+		"programdata/microsoft", "programdata/package cache",
+	}
+	winProgramFilesSysSubdirs = []string{
+		"common files", "windowsapps", "modifiablewindowsapps",
+		"windows defender", "windows defender advanced threat protection",
+		"windows nt", "windowspowershell", "internet explorer",
+		"windows mail", "windows media player", "windows photo viewer",
+		"windows portable devices", "windows security",
+	}
+	winAppContainerDirs  = []string{"program files", "program files (x86)", "programdata"}
+	unixStrictSysDirs    = []string{"/bin", "/sbin", "/usr", "/etc", "/dev", "/proc", "/sys", "/private/etc", "/system", "/library", "/applications/utilities"}
+	unixAppContainerDirs = []string{"/applications"}
+	unixAllowSubSys      = []string{"/var", "/tmp", "/private/var", "/private/tmp", "/private", "/users", "/home", "/volumes", "/mnt", "/media"}
+	standardUserFolders  = []string{"desktop", "downloads", "documents", "pictures", "music", "videos", "movies"}
 )
 
 // ValidateCacheDirForPlatform is the platform-independent core validation logic.
@@ -164,9 +205,9 @@ func ValidateCacheDirForPlatform(rawPath, targetGOOS, homeDir string, evalSymlin
 		}
 	}
 
-	checkPath, checkDirs, allowSubSys := norm, unixStrictSysDirs, unixAllowSubSys
+	checkPath, checkDirs, appContainerDirs, allowSubSys := norm, unixStrictSysDirs, unixAppContainerDirs, unixAllowSubSys
 	if isWindows {
-		checkDirs, allowSubSys = winSystemDirs, []string{"users"}
+		checkDirs, appContainerDirs, allowSubSys = winSystemDirs, winAppContainerDirs, []string{"users"}
 		if len(norm) >= 2 && norm[1] == ':' {
 			checkPath = strings.TrimPrefix(norm[2:], "/")
 		}
@@ -174,6 +215,22 @@ func ValidateCacheDirForPlatform(rawPath, targetGOOS, homeDir string, evalSymlin
 	for _, sys := range checkDirs {
 		if isSubpath(checkPath, sys) {
 			return dirErr(rawPath, ErrCodeSystemDir, fmt.Sprintf("system directory %q cannot be used as cache directory", resolved))
+		}
+	}
+	if isWindows {
+		for _, pf := range []string{"program files", "program files (x86)"} {
+			for _, sub := range winProgramFilesSysSubdirs {
+				if isSubpath(checkPath, pf+"/"+sub) {
+					return dirErr(rawPath, ErrCodeSystemDir, fmt.Sprintf("system directory %q cannot be used as cache directory", resolved))
+				}
+			}
+		}
+	} else if targetGOOS == "darwin" && isDarwinAppBundleContents(checkPath) {
+		return dirErr(rawPath, ErrCodeSystemDir, fmt.Sprintf("system directory %q cannot be used as cache directory", resolved))
+	}
+	for _, container := range appContainerDirs {
+		if isAtOrDirectChildOf(checkPath, container) {
+			return dirErr(rawPath, ErrCodeSystemDir, fmt.Sprintf("application container directory %q cannot be used directly as cache directory; please choose a dedicated subdirectory inside an application folder", resolved))
 		}
 	}
 	if homeDir != "" {
@@ -197,5 +254,68 @@ func ValidateCacheDirForPlatform(rawPath, targetGOOS, homeDir string, evalSymlin
 		}
 	}
 
+	return nil
+}
+
+// CheckCacheDirWritable verifies that rawPath exists as a writable directory or can be
+// created under its nearest existing ancestor without leaving probe artifacts on disk.
+func CheckCacheDirWritable(rawPath string) error {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return dirErr(rawPath, ErrCodeEmpty, "cache directory cannot be empty")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		abs = filepath.Clean(trimmed)
+	}
+
+	fi, statErr := os.Stat(abs)
+	if statErr == nil {
+		if !fi.IsDir() {
+			return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("cache path %q is a file, not a directory", rawPath))
+		}
+		f, err := os.CreateTemp(abs, ".gbf_write_probe.*")
+		if err != nil {
+			return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("cache directory %q is not writable (check folder permissions): %v", rawPath, err))
+		}
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+		return nil
+	}
+	if !os.IsNotExist(statErr) {
+		return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("cannot access cache directory %q: %v", rawPath, statErr))
+	}
+
+	cur := filepath.Dir(abs)
+	var parentFi os.FileInfo
+	var parentErr error
+	for {
+		parentFi, parentErr = os.Stat(cur)
+		if parentErr == nil || !os.IsNotExist(parentErr) {
+			break
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	if parentErr != nil {
+		return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("parent directory %q cannot host cache directory %q: %v", cur, rawPath, parentErr))
+	}
+	if !parentFi.IsDir() {
+		return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("parent path %q is not a directory for %q", cur, rawPath))
+	}
+
+	probeDir, err := os.MkdirTemp(cur, ".gbf_write_probe.*")
+	if err != nil {
+		return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("cannot create cache directory under %q (permission denied or read-only): %v", cur, err))
+	}
+	defer os.RemoveAll(probeDir)
+
+	if err := os.WriteFile(filepath.Join(probeDir, "probe"), []byte("ok"), 0644); err != nil {
+		return dirErr(rawPath, ErrCodeNotWritable, fmt.Sprintf("cannot write files under %q: %v", cur, err))
+	}
 	return nil
 }

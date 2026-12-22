@@ -5,8 +5,9 @@ upstream: git@github.com:Sagisawa/GBF-Accelerator.git
 
 main mirrors upstream. Do not put custom patches on main.
 codex/local-cache-safety is the maintained custom branch.
-codex/update-v2.6.1 integrates the upstream v2.6.1 tag.
-The OPTIONS forwarding fix and macOS cache migration are part of this tag.
+codex/update-v2.6.2 integrates the upstream v2.6.2 tag.
+This version adds on-demand diagnostics, 304 cache improvements and cache directory
+checks. Keep the upstream AGPL-3.0 license in the package.
 The existing Windows root CA is reused. Leave asset_upstream_proxy empty when
 static assets and dynamic API calls should share the existing Clash upstream.
 
@@ -24,6 +25,8 @@ Local patches to preserve:
   local and out of packages. The dashboard can export a summary and pause recording.
   Historical comparisons must never change routing or cause extra game requests.
   Keep the API replay guard, prefetch exclusion and cache hit tests intact.
+  Stage telemetry and observation history can be disabled independently. Prefetch
+  may update recent addresses but must never contribute to either timing series.
 - Custom packaging and maintenance instructions.
 
 Offline region data
@@ -54,6 +57,9 @@ Update procedure (replace the version/branch names as needed):
 11. Push maintained and integration branches to origin, never to upstream.
 12. Build with tools/Build-LocalTrial.ps1 (Go on PATH, or -GoExecutable <absolute path>).
     Add -DirectTrial for a new direct-mode trial. The default build uses Clash.
+    Check the SHA-256 and size of the tagged Xposed APK in both upstream releases
+    (GBF-Accelerator and GBF-Accelerator-Assets). Update the version-specific linker
+    flags to match release.yml. Do not reuse the previous tag's digest.
     This runs frontend tests/build, embeds assets, and creates a fresh package directory.
     It never terminates a running accelerator or packages local certificates/cache.
 
@@ -63,7 +69,7 @@ the presence of a workflow does not mean tests passed. Windows ACL tests run loc
 
 Installing a custom upgrade:
 Exit the running accelerator through its tray menu, back up its executable, and replace
-only GBF_Accelerator.exe. Keep config.json, certs/ and cache/. Do not overlay the fresh
-package's default config on an existing installation. ZeroOmega PAC and Clash settings
-remain unchanged. Revert by restoring the previous executable if necessary.
+only GBF_Accelerator.exe. Keep config.json, direct-observations.json, certs/ and cache/.
+Keep the existing configuration instead of copying the package defaults. ZeroOmega PAC
+and Clash settings remain unchanged. Revert by restoring the previous executable if necessary.
 Do not use the upstream binary updater to maintain custom patches.

@@ -191,9 +191,10 @@ func (f *prefetchDeadFilter) Len() int {
 }
 
 const (
-	defaultPrefetchWorkers = 3
-	defaultDiskWarmWorkers = 2
-	maxDiskWarmItemBytes   = 512 * 1024 // Covers 99.2% of GBF static assets without RAM churn
+	defaultPrefetchWorkers        = 3
+	defaultDiskWarmWorkers        = 2
+	maxDiskWarmItemBytes          = 512 * 1024 // Covers 99.2% of GBF static assets for prefetch discovery cascade
+	maxForeground304WarmItemBytes = 64 * 1024  // Bounds 304 disk->RAM warm to small assets to prevent SLRU scan pollution
 )
 
 type PrefetchEngine struct {
@@ -203,6 +204,8 @@ type PrefetchEngine struct {
 	prio2Queue        chan prefetchItem // Medium: Images / Textures
 	prio3Queue        chan prefetchItem // Low: Audio / Other
 	diskWarmCh        chan prefetchItem // Local-only Disk->RAM Probation warmup (zero network traffic)
+	diskWarmMu        sync.Mutex
+	diskWarmQueued    map[string]struct{}
 	execCh            chan prefetchItem
 	execSlots         chan struct{}
 	inflightMu        sync.Mutex
@@ -226,7 +229,8 @@ func newPrefetchEngine(srv *ProxyServer) *PrefetchEngine {
 		prio1Queue:        make(chan prefetchItem, 256),
 		prio2Queue:        make(chan prefetchItem, 256),
 		prio3Queue:        make(chan prefetchItem, 256),
-		diskWarmCh:        make(chan prefetchItem, 128),
+		diskWarmCh:        make(chan prefetchItem, 256),
+		diskWarmQueued:    make(map[string]struct{}, 256),
 		execCh:            make(chan prefetchItem, defaultPrefetchWorkers),
 		execSlots:         make(chan struct{}, defaultPrefetchWorkers),
 		inflight:          make(map[string]struct{}),
@@ -449,6 +453,9 @@ func (pe *PrefetchEngine) maybeEnqueueDiscoveryWithDepth(host, path string, data
 	case pe.discoveryCh <- prefetchCandidate{host: host, path: path, data: data, depth: depth}:
 	default:
 		// Queue full, drop without delaying foreground path
+		if pe.srv != nil && pe.srv.stats != nil {
+			pe.srv.stats.IncDiscoveryQueueDrop()
+		}
 	}
 }
 
@@ -502,6 +509,9 @@ func (pe *PrefetchEngine) MaybeEnqueueGameData(req *http.Request, targetHost str
 	case pe.discoveryCh <- cand:
 	default:
 		// Queue full, drop without delaying foreground path
+		if pe.srv != nil && pe.srv.stats != nil {
+			pe.srv.stats.IncDiscoveryQueueDrop()
+		}
 	}
 }
 
@@ -722,7 +732,7 @@ func (pe *PrefetchEngine) dispatchDiscoveredRefsWithDepth(refs []discoveredRef, 
 		h, p, prio := r.host, r.path, r.prio
 		ns, _ := NormalizeAssetNamespace(h)
 		cleanP, _, _ := strings.Cut(p, "?")
-		if pe.srv.cacheMgr.HasCacheWithNamespace(ns, cleanP) {
+		if pe.srv.cacheMgr.HasIndexedCacheWithNamespace(ns, cleanP) {
 			if ci := pe.srv.cacheMgr.PeekAnyRAMWithNamespace(ns, cleanP); ci != nil {
 				// Already resident in RAM: still cascade P1 scripts (depth 0 -> 1) so
 				// referenced battle sprites on disk can be warmed into RAM Probation.
@@ -732,10 +742,7 @@ func (pe *PrefetchEngine) dispatchDiscoveredRefsWithDepth(refs []discoveredRef, 
 			} else if pe.diskWarmCh != nil {
 				// Asset is on disk only: asynchronously preload into SLRU Probation
 				// with zero network traffic so the browser hits RAM in <0.1ms.
-				select {
-				case pe.diskWarmCh <- prefetchItem{prio: prio, host: h, path: cleanP, depth: depth}:
-				default:
-				}
+				pe.enqueueDiskWarm(prefetchItem{prio: prio, host: h, path: cleanP, depth: depth})
 			}
 			continue
 		}
@@ -757,6 +764,9 @@ func (pe *PrefetchEngine) dispatchDiscoveredRefsWithDepth(refs []discoveredRef, 
 		if !pe.enqueueTask(prefetchItem{prio: prio, host: h, path: p, depth: depth}) {
 			// Queue full, drop and release inflight key
 			pe.removeInflight(key)
+			if pe.srv.stats != nil {
+				pe.srv.stats.IncPrefetchQueueDrop()
+			}
 		}
 	}
 }
@@ -872,6 +882,46 @@ func (pe *PrefetchEngine) fetchExecutor() {
 	}
 }
 
+func (pe *PrefetchEngine) enqueueDiskWarm(item prefetchItem) bool {
+	if pe == nil || pe.diskWarmCh == nil || pe.IsStopped() {
+		return false
+	}
+	key := prefetchInflightKey(item.host, item.path)
+	pe.diskWarmMu.Lock()
+	if pe.diskWarmQueued == nil {
+		pe.diskWarmQueued = make(map[string]struct{}, 256)
+	}
+	if _, exists := pe.diskWarmQueued[key]; exists {
+		pe.diskWarmMu.Unlock()
+		return false
+	}
+	pe.diskWarmQueued[key] = struct{}{}
+	pe.diskWarmMu.Unlock()
+
+	select {
+	case pe.diskWarmCh <- item:
+		return true
+	default:
+		pe.clearDiskWarmQueued(item.host, item.path)
+		if pe.srv != nil && pe.srv.stats != nil {
+			pe.srv.stats.IncDiskWarmQueueDrop()
+		}
+		return false
+	}
+}
+
+func (pe *PrefetchEngine) clearDiskWarmQueued(host, path string) {
+	if pe == nil {
+		return
+	}
+	key := prefetchInflightKey(host, path)
+	pe.diskWarmMu.Lock()
+	if pe.diskWarmQueued != nil {
+		delete(pe.diskWarmQueued, key)
+	}
+	pe.diskWarmMu.Unlock()
+}
+
 // EnqueueForegroundDiskWarm asynchronously queues a small disk-only asset hit by a
 // foreground conditional request so diskWarmWorker loads it into RAM SLRU Probation
 // once foreground traffic is idle, without adding latency to the 304 response.
@@ -883,16 +933,13 @@ func (pe *PrefetchEngine) EnqueueForegroundDiskWarm(host, urlPath string) {
 	if cleanP == "" {
 		return
 	}
-	select {
-	case pe.diskWarmCh <- prefetchItem{
+	pe.enqueueDiskWarm(prefetchItem{
 		prio:           2,
 		host:           host,
 		path:           cleanP,
 		depth:          1,
 		fromForeground: true,
-	}:
-	default:
-	}
+	})
 }
 
 func (pe *PrefetchEngine) diskWarmWorker() {
@@ -901,6 +948,7 @@ func (pe *PrefetchEngine) diskWarmWorker() {
 		case <-pe.stopChan:
 			return
 		case item := <-pe.diskWarmCh:
+			pe.clearDiskWarmQueued(item.host, item.path)
 			if pe.srv == nil || pe.srv.cacheMgr == nil || pe.srv.stats == nil || pe.srv.cfgMgr == nil {
 				continue
 			}
@@ -912,7 +960,14 @@ func (pe *PrefetchEngine) diskWarmWorker() {
 				continue
 			}
 			ns, _ := NormalizeAssetNamespace(item.host)
-			ci, warmed := pe.srv.cacheMgr.WarmSingleDiskItem(ns, item.path, maxDiskWarmItemBytes)
+			maxBytes := int64(maxDiskWarmItemBytes)
+			if item.fromForeground {
+				maxBytes = maxForeground304WarmItemBytes
+			}
+			ci, warmed := pe.srv.cacheMgr.WarmSingleDiskItem(ns, item.path, maxBytes)
+			if warmed {
+				pe.srv.stats.IncDiskWarmSuccess()
+			}
 			if !warmed && item.depth < 1 && item.prio == 1 {
 				// A concurrent depth=1 warm (e.g. manifest -> twin CJS) or foreground read
 				// may have admitted this script into RAM ahead of the depth=0 warm task.

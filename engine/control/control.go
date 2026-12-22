@@ -53,11 +53,11 @@ type ControlServer struct {
 	// config, or performs a listener/system side effect derived from that config, must hold it.
 	// Otherwise a stale candidate snapshot can revert another writer's already committed update
 	// and leave the persisted config, the runtime and the system state disagreeing.
-	applyMu     sync.Mutex
-	distDir     string
-	running     bool
-	closedChan  chan struct{}
-	quitFunc    func()
+	applyMu    sync.Mutex
+	distDir    string
+	running    bool
+	closedChan chan struct{}
+	quitFunc   func()
 
 	// Background Cache Task state
 	cacheTaskMu         sync.Mutex
@@ -689,6 +689,11 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 			c.handleTelemetry(w, req)
 			return
 		}
+	case "/api/telemetry/detail":
+		if req.Method == http.MethodGet {
+			c.handleTelemetryDetail(w, req)
+			return
+		}
 	case "/api/logs":
 		if req.Method == http.MethodGet {
 			c.handleLogs(w, req)
@@ -943,16 +948,16 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"pid":                        os.Getpid(),
-		"version":                    config.AppVersion,
-		"engine":                     "go",
-		"platform":                   runtime.GOOS,
-		"arch":                       runtime.GOARCH,
-		"language":                   cfg.Language,
-		"proxy_running":              proxyRunning,
-		"listen_host":                c.cfgMgr.GetEffectiveListenHost(),
-		"listen_port":                cfg.ListenPort,
-		"control_port":               cfg.ControlPort,
+		"pid":                            os.Getpid(),
+		"version":                        config.AppVersion,
+		"engine":                         "go",
+		"platform":                       runtime.GOOS,
+		"arch":                           runtime.GOARCH,
+		"language":                       cfg.Language,
+		"proxy_running":                  proxyRunning,
+		"listen_host":                    c.cfgMgr.GetEffectiveListenHost(),
+		"listen_port":                    cfg.ListenPort,
+		"control_port":                   cfg.ControlPort,
 		"upstream_proxy":                 effectiveUpstreamProxy,
 		"asset_upstream_proxy":           cfg.AssetUpstreamProxy,
 		"effective_asset_upstream_proxy": cfg.GetEffectiveAssetUpstreamProxy(),
@@ -960,26 +965,26 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		"direct_peers":                   directPeers,
 		"observation_enabled":            c.proxySrv != nil && c.proxySrv.ObservationEnabled(),
 		"observation_storage_error":      c.proxySrv != nil && c.proxySrv.ObservationStorageError(),
-		"allow_lan":                  cfg.AllowLAN,
-		"lan_ip":                     lanIP,
-		"system_proxy_enabled":       sysproxy.IsPACProxyEnabled(cfg.ListenPort),
-		"system_proxy_conflict":      sysproxyConflict,
-		"ca_installed":               caInstalled,
-		"ca_fingerprint":             caFingerprint,
-		"startup_enabled":            startup.IsStartupEnabled(),
-		"startup_supported":          startup.IsStartupSupported(),
-		"is_auditing_cache":          isAuditing,
-		"is_slimming_cache":          isSlimming,
-		"is_boosting_cache":          isBoosting,
-		"is_scanning_cache":          isScanning,
-		"is_clearing_category_cache": isClearingCategory,
-		"active_cache_task_id":       activeTaskID,
-		"active_cache_task_type":     activeTaskType,
-		"active_api_count":           c.stats.ActiveAPICount.Load(),
-		"active_foreground_assets":   c.stats.ActiveForegroundAssets.Load(),
-		"uptime_seconds":           uptime,
-		"requests":                 c.stats.RequestsMap(),
-		"telemetry":                c.getTelemetrySummary(),
+		"allow_lan":                      cfg.AllowLAN,
+		"lan_ip":                         lanIP,
+		"system_proxy_enabled":           sysproxy.IsPACProxyEnabled(cfg.ListenPort),
+		"system_proxy_conflict":          sysproxyConflict,
+		"ca_installed":                   caInstalled,
+		"ca_fingerprint":                 caFingerprint,
+		"startup_enabled":                startup.IsStartupEnabled(),
+		"startup_supported":              startup.IsStartupSupported(),
+		"is_auditing_cache":              isAuditing,
+		"is_slimming_cache":              isSlimming,
+		"is_boosting_cache":              isBoosting,
+		"is_scanning_cache":              isScanning,
+		"is_clearing_category_cache":     isClearingCategory,
+		"active_cache_task_id":           activeTaskID,
+		"active_cache_task_type":         activeTaskType,
+		"active_api_count":               c.stats.ActiveAPICount.Load(),
+		"active_foreground_assets":       c.stats.ActiveForegroundAssets.Load(),
+		"uptime_seconds":                 uptime,
+		"requests":                       c.stats.RequestsMap(),
+		"telemetry":                      c.getTelemetrySummary(),
 		"cache": map[string]interface{}{
 			"ram_items":          ramItems,
 			"ram_mb":             math.Round(float64(ramBytes)/(1024*1024)*100) / 100,
@@ -1253,7 +1258,7 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 			c.sendJSON(w, http.StatusBadRequest, map[string]interface{}{
 				"ok": false, "code": "CACHE_DIR_INVALID",
 				"validation_code": validationCode,
-				"error": err.Error(), "message": err.Error(),
+				"error":           err.Error(), "message": err.Error(),
 			})
 			return
 		}
@@ -1270,6 +1275,17 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 			return
 		}
 		defer c.finishCacheTask(cacheSwitchTaskID, "cache_dir_switch", "completed", false, nil, "")
+
+		if err := config.CheckCacheDirWritable(candidate.CacheDir); err != nil {
+			c.sendJSON(w, http.StatusBadRequest, map[string]interface{}{
+				"ok":              false,
+				"code":            "CACHE_DIR_NOT_WRITABLE",
+				"validation_code": config.ErrCodeNotWritable,
+				"error":           err.Error(),
+				"message":         err.Error(),
+			})
+			return
+		}
 	}
 
 	// 1. Persist and commit configuration BEFORE mutating listeners.
@@ -1469,10 +1485,10 @@ func (c *ControlServer) rejectUnsafeCacheMaintenance(w http.ResponseWriter) bool
 		message := "当前缓存目录不符合清理安全规则。旧目录仍可继续读写，但为避免误删用户数据，已禁用磁盘清理、瘦身和审计修复；请在设置中更换为专用缓存目录后再执行。"
 		c.sendJSON(w, http.StatusConflict, map[string]interface{}{
 			"ok": false, "code": "CACHE_DIR_REQUIRES_RELOCATION",
-			"validation_code": validationCode,
-			"cache_dir": c.cacheMgr.GetCacheBase(),
+			"validation_code":                validationCode,
+			"cache_dir":                      c.cacheMgr.GetCacheBase(),
 			"destructive_operations_blocked": true,
-			"error": message, "message": message,
+			"error":                          message, "message": message,
 		})
 		return true
 	}
@@ -1541,7 +1557,28 @@ func (c *ControlServer) handleCacheClear(w http.ResponseWriter, req *http.Reques
 
 func (c *ControlServer) handleOpenCacheFolder(w http.ResponseWriter, req *http.Request) {
 	base := c.cacheMgr.GetCacheBase()
-	_ = os.MkdirAll(base, 0755)
+	if err := os.MkdirAll(base, 0755); err != nil {
+		msg := fmt.Sprintf("无法创建或访问缓存目录 %q（请检查目录写入权限）: %v", base, err)
+		c.sendJSON(w, http.StatusForbidden, map[string]interface{}{
+			"ok":      false,
+			"code":    "CACHE_DIR_OPEN_FAILED",
+			"path":    base,
+			"error":   msg,
+			"message": msg,
+		})
+		return
+	}
+	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
+		msg := fmt.Sprintf("缓存目录不可用 %q", base)
+		c.sendJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"ok":      false,
+			"code":    "CACHE_DIR_OPEN_FAILED",
+			"path":    base,
+			"error":   msg,
+			"message": msg,
+		})
+		return
+	}
 	go func() {
 		_ = c.openFolderFn(base)
 	}()
@@ -2655,6 +2692,125 @@ func (c *ControlServer) handleTelemetry(w http.ResponseWriter, req *http.Request
 	c.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":        true,
 		"telemetry": c.getTelemetrySummary(),
+	})
+}
+
+func formatLatencyPercentiles(lat telemetry.LatencyPercentiles) map[string]interface{} {
+	return map[string]interface{}{
+		"p50_ms":  round2(lat.P50),
+		"p95_ms":  round2(lat.P95),
+		"p99_ms":  round2(lat.P99),
+		"avg_ms":  round2(lat.Avg),
+		"min_ms":  round2(lat.Min),
+		"max_ms":  round2(lat.Max),
+		"samples": lat.Samples,
+	}
+}
+
+func formatHistogramSnapshot(h telemetry.HistogramSnapshot) map[string]interface{} {
+	return map[string]interface{}{
+		"samples":    h.Samples,
+		"avg_ms":     round2(h.AvgMs),
+		"max_ms":     round2(h.MaxMs),
+		"est_p50_ms": round2(h.EstP50Ms),
+		"est_p95_ms": round2(h.EstP95Ms),
+		"est_p99_ms": round2(h.EstP99Ms),
+		"buckets":    h.Buckets,
+	}
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+func (c *ControlServer) getTelemetryDetail() map[string]interface{} {
+	if c.stats == nil {
+		return map[string]interface{}{
+			"enabled": false,
+		}
+	}
+	var persistDrops int64
+	var singleFlightShared int64
+	if c.cacheMgr != nil {
+		persistDrops = c.cacheMgr.PersistDrops()
+		if sf := c.cacheMgr.SingleFlight(); sf != nil {
+			singleFlightShared = sf.SharedHits()
+		}
+	}
+	var prefetchQueueLen int
+	if c.proxySrv != nil {
+		prefetchQueueLen = c.proxySrv.PrefetchQueueLen()
+	}
+
+	ramTotal := c.stats.RAMHits.Load()
+	ramBoost := c.stats.RAMBoostHits.Load()
+	ramSLRU := ramTotal - ramBoost
+	if ramSLRU < 0 {
+		ramSLRU = 0
+	}
+
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	var lastPauseMS float64
+	if mem.NumGC > 0 {
+		lastPauseMS = round2(float64(mem.PauseNs[(mem.NumGC+255)%256]) / 1e6)
+	}
+
+	enabled := true
+	if c.cfgMgr != nil {
+		enabled = c.cfgMgr.Get().EnableAPITelemetry
+	}
+
+	return map[string]interface{}{
+		"enabled": enabled,
+		"paths": map[string]interface{}{
+			"api":              formatLatencyPercentiles(c.stats.APILatencySnapshot()),
+			"asset_miss_ttfb":  formatLatencyPercentiles(c.stats.AssetMissTTFBSnapshot()),
+			"ram_hit":          formatHistogramSnapshot(c.stats.RAMHitHistogramSnapshot()),
+			"disk_hit":         formatHistogramSnapshot(c.stats.DiskHitHistogramSnapshot()),
+			"not_modified_304": formatHistogramSnapshot(c.stats.NotModifiedHistogramSnapshot()),
+		},
+		"upstream_stages": map[string]interface{}{
+			"dns":     formatLatencyPercentiles(c.stats.UpstreamDNSSnapshot()),
+			"connect": formatLatencyPercentiles(c.stats.UpstreamConnectSnapshot()),
+			"tls":     formatLatencyPercentiles(c.stats.UpstreamTLSSnapshot()),
+			"ttfb":    formatLatencyPercentiles(c.stats.UpstreamTTFBSnapshot()),
+		},
+		"cache_breakdown": map[string]interface{}{
+			"ram_boost_hits":      ramBoost,
+			"ram_slru_hits":       ramSLRU,
+			"disk_hits":           c.stats.DiskHits.Load(),
+			"not_modified_hits":   c.stats.NotModifiedHits.Load(),
+			"cache_misses":        c.stats.CacheMisses.Load(),
+			"singleflight_shared": singleFlightShared,
+			"disk_warm_successes": c.stats.DiskWarmSuccesses.Load(),
+			"prefetch_requests":   c.stats.PrefetchRequests.Load(),
+			"prefetch_successes":  c.stats.PrefetchSuccesses.Load(),
+			"prefetch_reused":     c.stats.PrefetchReused.Load(),
+		},
+		"queues": map[string]interface{}{
+			"persist_drops":      persistDrops,
+			"prefetch_drops":     c.stats.PrefetchQueueDrops.Load(),
+			"discovery_drops":    c.stats.DiscoveryQueueDrops.Load(),
+			"disk_warm_drops":    c.stats.DiskWarmQueueDrops.Load(),
+			"log_drops":          c.stats.LogDrops.Load(),
+			"prefetch_queue_len": prefetchQueueLen,
+		},
+		"runtime": map[string]interface{}{
+			"goroutines":       runtime.NumGoroutine(),
+			"heap_alloc_mb":    round2(float64(mem.HeapAlloc) / (1024 * 1024)),
+			"heap_inuse_mb":    round2(float64(mem.HeapInuse) / (1024 * 1024)),
+			"sys_mb":           round2(float64(mem.Sys) / (1024 * 1024)),
+			"num_gc":           mem.NumGC,
+			"gc_pause_last_ms": lastPauseMS,
+		},
+	}
+}
+
+func (c *ControlServer) handleTelemetryDetail(w http.ResponseWriter, req *http.Request) {
+	c.sendJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":     true,
+		"detail": c.getTelemetryDetail(),
 	})
 }
 

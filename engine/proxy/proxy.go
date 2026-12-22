@@ -635,6 +635,63 @@ func (s *ProxyServer) tracedRequest(req *http.Request) *http.Request {
 	return s.traceAsset(req, nil, s.telemetryEnabled())
 }
 
+func (s *ProxyServer) attachUpstreamStageTrace(trace *httptrace.ClientTrace) {
+	if trace == nil || s.stats == nil {
+		return
+	}
+	baseTime := time.Now()
+	monoOffset := func() int64 {
+		d := time.Since(baseTime)
+		if d < 0 {
+			d = 0
+		}
+		return int64(d) + 1
+	}
+	var dnsStart, connStart, tlsStart, wroteReqAt atomic.Int64
+	var ttfbRecorded atomic.Bool
+
+	trace.DNSStart = func(_ httptrace.DNSStartInfo) {
+		dnsStart.Store(monoOffset())
+	}
+	trace.DNSDone = func(info httptrace.DNSDoneInfo) {
+		if info.Err == nil {
+			if start := dnsStart.Swap(0); start > 0 {
+				s.stats.RecordUpstreamDNS(time.Duration(monoOffset() - start))
+			}
+		}
+	}
+	trace.ConnectStart = func(_, _ string) {
+		connStart.Store(monoOffset())
+	}
+	trace.ConnectDone = func(_, _ string, err error) {
+		if err == nil {
+			if start := connStart.Swap(0); start > 0 {
+				s.stats.RecordUpstreamConnect(time.Duration(monoOffset() - start))
+			}
+		}
+	}
+	trace.TLSHandshakeStart = func() {
+		tlsStart.Store(monoOffset())
+	}
+	trace.TLSHandshakeDone = func(_ tls.ConnectionState, err error) {
+		if err == nil {
+			if start := tlsStart.Swap(0); start > 0 {
+				s.stats.RecordUpstreamTLS(time.Duration(monoOffset() - start))
+			}
+		}
+	}
+	trace.WroteRequest = func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			wroteReqAt.Store(monoOffset())
+		}
+	}
+	trace.GotFirstResponseByte = func() {
+		if start := wroteReqAt.Load(); start > 0 && ttfbRecorded.CompareAndSwap(false, true) {
+			s.stats.RecordUpstreamTTFB(time.Duration(monoOffset() - start))
+		}
+	}
+}
+
 func (s *ProxyServer) traceAsset(req *http.Request, peers *directPeers, telemetry bool) *http.Request {
 	if !telemetry && peers == nil {
 		return req
@@ -648,6 +705,9 @@ func (s *ProxyServer) traceAsset(req *http.Request, peers *directPeers, telemetr
 				peers.gotConn(req, info)
 			}
 		},
+	}
+	if telemetry {
+		s.attachUpstreamStageTrace(trace)
 	}
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 }
@@ -715,6 +775,7 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Cli
 	var getConnCalls atomic.Int32
 	attemptCtx = context.WithValue(attemptCtx, apiAttemptCounterKey{}, &proxyCalls)
 	var tracedReq *http.Request
+	telEnabled := s.telemetryEnabled()
 	trace := &httptrace.ClientTrace{
 		GetConn: func(_ string) {
 			if getConnCalls.Add(1) > 1 {
@@ -732,7 +793,7 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Cli
 				cancelAttempt(errTransportReplayBlocked)
 				return
 			}
-			if s.telemetryEnabled() {
+			if telEnabled {
 				s.stats.RecordConnReuse(info.Reused)
 			}
 			if peers != nil {
@@ -747,6 +808,9 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Cli
 				tracedReq.Body = nonReplayableBody{}
 			}
 		},
+	}
+	if telEnabled {
+		s.attachUpstreamStageTrace(trace)
 	}
 	tracedReq = req.WithContext(httptrace.WithClientTrace(attemptCtx, trace))
 	return tracedReq, cancelAttempt
@@ -1995,7 +2059,7 @@ func (s *ProxyServer) forwardPlainProxy(conn net.Conn, req *http.Request) bool {
 	}
 
 	var bodyBytes []byte
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		var bodyErr error
 		bodyBytes, bodyErr = io.ReadAll(req.Body)
 		_ = req.Body.Close()
@@ -2132,10 +2196,12 @@ func (s *ProxyServer) forwardPlainProxy(conn net.Conn, req *http.Request) bool {
 		}
 		s.prefetch.MaybeEnqueueGameData(req, prefetchHost, teeBytes)
 	}
-	elapsed := time.Since(startTime).Milliseconds()
+	elapsedDur := time.Since(startTime)
+	elapsed := elapsedDur.Milliseconds()
 	if s.telemetryEnabled() {
 		s.stats.RecordProtocol(resp.Proto)
 		s.stats.RecordLatency(float64(elapsed))
+		s.stats.RecordAPILatency(elapsedDur)
 	}
 	reusedStr := "new"
 	if reqReused {
@@ -2270,17 +2336,54 @@ func isConditionalRequest(req *http.Request) bool {
 }
 
 func (s *ProxyServer) sendNotModifiedResponse(w io.Writer, item *cache.CacheItem, urlPath string, reqClose bool) {
-	hdr := make(http.Header)
+	if item == nil {
+		return
+	}
+	if hw, ok := w.(*h2ResponseWriter); ok {
+		dst := hw.rw.Header()
+		dst["Date"] = fastHTTPDateSlice()
+		if item.ETag != "" {
+			dst["Etag"] = []string{item.ETag}
+		}
+		if item.LastModified != "" {
+			dst["Last-Modified"] = []string{item.LastModified}
+		}
+		dst["Cache-Control"] = s.getCacheControlHeaderSlice(urlPath)
+		dst["Access-Control-Allow-Origin"] = hdrAllowAllOrigin
+		hw.rw.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	buf := responseBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 128*1024 {
+			responseBufferPool.Put(buf)
+		}
+	}()
+
+	buf.WriteString("HTTP/1.1 304 Not Modified\r\nDate: ")
+	buf.WriteString(fastHTTPDateString())
+	buf.WriteString("\r\n")
 	if item.ETag != "" {
-		hdr.Set("ETag", item.ETag)
+		buf.WriteString("ETag: ")
+		buf.WriteString(item.ETag)
+		buf.WriteString("\r\n")
 	}
 	if item.LastModified != "" {
-		hdr.Set("Last-Modified", item.LastModified)
+		buf.WriteString("Last-Modified: ")
+		buf.WriteString(item.LastModified)
+		buf.WriteString("\r\n")
 	}
-	hdr.Set("Cache-Control", s.getCacheControlHeader(urlPath))
-	hdr.Set("Access-Control-Allow-Origin", "*")
-
-	writeHTTPResponse(w, http.StatusNotModified, hdr, nil, false, reqClose)
+	buf.WriteString("Cache-Control: ")
+	buf.WriteString(s.getCacheControlHeader(urlPath))
+	buf.WriteString("\r\nAccess-Control-Allow-Origin: *\r\n")
+	if reqClose {
+		buf.WriteString("Connection: close\r\n\r\n")
+	} else {
+		buf.WriteString("Connection: keep-alive\r\n\r\n")
+	}
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *ProxyServer) handleStaticAsset(w io.Writer, req *http.Request, targetHost string) bool {
@@ -2472,7 +2575,11 @@ func (s *ProxyServer) serveStaticAssetCore(w io.Writer, req *http.Request, targe
 		notModified := isClientNotModified(req, item)
 
 		if isRAMHit {
-			s.stats.IncRAMHit()
+			if hitSrc == "RAM-BOOST" {
+				s.stats.IncRAMBoostHit()
+			} else {
+				s.stats.IncRAMHit()
+			}
 			// P2: Hot path optimization: lightweight atomic counters only for RAM hits (200 and 304)
 		} else {
 			s.stats.IncDiskHit()
@@ -2485,10 +2592,12 @@ func (s *ProxyServer) serveStaticAssetCore(w io.Writer, req *http.Request, targe
 
 		// Conditional GET: 304 Not Modified check (0 字节缓存正文读取；仅访问必要的文件元数据/.ext)
 		if notModified {
-			if !isRAMHit && s.prefetch != nil && item.Size > 0 && item.Size <= maxDiskWarmItemBytes {
+			s.stats.IncNotModifiedHit()
+			if !isRAMHit && s.prefetch != nil && item.Size > 0 && item.Size <= maxForeground304WarmItemBytes {
 				s.prefetch.EnqueueForegroundDiskWarm(targetHost, req.URL.Path)
 			}
 			s.sendNotModifiedResponse(w, item, req.URL.Path, req.Close)
+			s.stats.RecordNotModifiedLatency(time.Since(cacheStart))
 			return !req.Close
 		}
 
@@ -2530,6 +2639,11 @@ func (s *ProxyServer) serveStaticAssetCore(w io.Writer, req *http.Request, targe
 		if item.Data != nil {
 			// GET request: body is loaded (RAM hit or loaded disk item), send fast
 			s.sendCachedAssetResponseFast(w, item, false, req.URL.Path, req.Close)
+			if isRAMHit {
+				s.stats.RecordRAMHitLatency(time.Since(cacheStart))
+			} else {
+				s.stats.RecordDiskHitLatency(time.Since(cacheStart))
+			}
 			if s.prefetch != nil && len(item.Data) >= 2 && (strings.HasSuffix(cleanPath, ".js") || strings.HasSuffix(cleanPath, ".json")) {
 				s.prefetch.MaybeEnqueueDiscovery(targetHost, req.URL.Path, item.Data)
 			}
@@ -2541,10 +2655,12 @@ func (s *ProxyServer) serveStaticAssetCore(w io.Writer, req *http.Request, targe
 		if item.Size <= maxRAMItemSize {
 			if fullItem, _ := s.cacheMgr.GetWithNamespace(ns, req.URL.Path); fullItem != nil && fullItem.Data != nil {
 				s.sendCachedAssetResponseFast(w, fullItem, false, req.URL.Path, req.Close)
+				s.stats.RecordDiskHitLatency(time.Since(cacheStart))
 				return !req.Close
 			}
 		} else {
 			if ok, keepAlive := s.streamCachedDiskItemToClient(w, req, ns, item); ok {
+				s.stats.RecordDiskHitLatency(time.Since(cacheStart))
 				return keepAlive
 			}
 		}
@@ -2614,6 +2730,7 @@ func (s *ProxyServer) serveStaticAssetCore(w io.Writer, req *http.Request, targe
 		if err == nil && resp != nil && s.telemetryEnabled() {
 			s.stats.RecordProtocol(resp.Proto)
 			s.stats.RecordLatency(float64(headerElapsed.Milliseconds()))
+			s.stats.RecordAssetMissTTFB(headerElapsed)
 		}
 		var finishOnce sync.Once
 		finishUpstream := func(uErr error, elapsed time.Duration) {
@@ -3160,6 +3277,7 @@ func (s *ProxyServer) handleStaticAssetHeadMiss(w io.Writer, req *http.Request, 
 		if fetchErr == nil && resp != nil && s.telemetryEnabled() {
 			s.stats.RecordProtocol(resp.Proto)
 			s.stats.RecordLatency(float64(headerElapsed.Milliseconds()))
+			s.stats.RecordAssetMissTTFB(headerElapsed)
 		}
 
 		var finishOnce sync.Once
@@ -4411,7 +4529,7 @@ func (s *ProxyServer) handleDynamicAPI(w io.Writer, req *http.Request, targetHos
 
 	startTime := time.Now()
 	var bodyBytes []byte
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		var bodyErr error
 		bodyBytes, bodyErr = io.ReadAll(req.Body)
 		_ = req.Body.Close()
@@ -4533,10 +4651,12 @@ func (s *ProxyServer) handleDynamicAPI(w io.Writer, req *http.Request, targetHos
 	if fetchErr == nil && s.prefetch != nil && resp != nil && resp.StatusCode == http.StatusOK && len(teeBytes) > 0 {
 		s.prefetch.MaybeEnqueueGameData(req, targetHost, teeBytes)
 	}
-	elapsed := time.Since(startTime).Milliseconds()
+	elapsedDur := time.Since(startTime)
+	elapsed := elapsedDur.Milliseconds()
 	if s.telemetryEnabled() {
 		s.stats.RecordProtocol(resp.Proto)
 		s.stats.RecordLatency(float64(elapsed))
+		s.stats.RecordAPILatency(elapsedDur)
 	}
 	reusedStr := "new"
 	if reqReused {
@@ -4877,7 +4997,82 @@ var (
 	hdrCacheNoCache    = []string{"no-cache"}
 	hdrCacheImmutable  = []string{"public, max-age=31536000, immutable"}
 	hdrCacheDefaultSWR = []string{"public, max-age=3600, stale-while-revalidate=86400"}
+
+	hdrCEGzip = []string{"gzip"}
+	hdrCEBr   = []string{"br"}
+	hdrCEZstd = []string{"zstd"}
+
+	hdrCTPNG         = []string{"image/png"}
+	hdrCTJPEG        = []string{"image/jpeg"}
+	hdrCTWebP        = []string{"image/webp"}
+	hdrCTGIF         = []string{"image/gif"}
+	hdrCTAppJS       = []string{"application/javascript"}
+	hdrCTTextJS      = []string{"text/javascript"}
+	hdrCTJSON        = []string{"application/json"}
+	hdrCTCSS         = []string{"text/css"}
+	hdrCTMP3         = []string{"audio/mpeg"}
+	hdrCTOGG         = []string{"audio/ogg"}
+	hdrCTMP4Audio    = []string{"audio/mp4"}
+	hdrCTWoff2       = []string{"font/woff2"}
+	hdrCTOctetStream = []string{"application/octet-stream"}
 )
+
+func (s *ProxyServer) getCacheControlHeaderSlice(urlPath string) []string {
+	switch s.getCacheControlHeader(urlPath) {
+	case "no-cache":
+		return hdrCacheNoCache
+	case "public, max-age=31536000, immutable":
+		return hdrCacheImmutable
+	default:
+		return hdrCacheDefaultSWR
+	}
+}
+
+func cachedContentEncodingSlice(ce string) []string {
+	switch ce {
+	case "gzip":
+		return hdrCEGzip
+	case "br":
+		return hdrCEBr
+	case "zstd":
+		return hdrCEZstd
+	default:
+		return []string{ce}
+	}
+}
+
+func cachedContentTypeSlice(ct string) []string {
+	switch ct {
+	case "image/png":
+		return hdrCTPNG
+	case "image/jpeg":
+		return hdrCTJPEG
+	case "image/webp":
+		return hdrCTWebP
+	case "image/gif":
+		return hdrCTGIF
+	case "application/javascript":
+		return hdrCTAppJS
+	case "text/javascript":
+		return hdrCTTextJS
+	case "application/json":
+		return hdrCTJSON
+	case "text/css":
+		return hdrCTCSS
+	case "audio/mpeg":
+		return hdrCTMP3
+	case "audio/ogg":
+		return hdrCTOGG
+	case "audio/mp4":
+		return hdrCTMP4Audio
+	case "font/woff2":
+		return hdrCTWoff2
+	case "application/octet-stream":
+		return hdrCTOctetStream
+	default:
+		return []string{ct}
+	}
+}
 
 // sendCachedAssetResponseFast serializes a cached-asset 200 response straight from the
 // immutable cache.CacheItem fields, avoiding the per-request http.Header map that
@@ -4903,8 +5098,9 @@ func (s *ProxyServer) sendCachedAssetResponseFast(w io.Writer, item *cache.Cache
 
 	if hw, ok := w.(*h2ResponseWriter); ok {
 		dst := hw.rw.Header()
+		dst["Date"] = fastHTTPDateSlice()
 		if item.ContentType != "" {
-			dst["Content-Type"] = []string{item.ContentType}
+			dst["Content-Type"] = cachedContentTypeSlice(item.ContentType)
 		}
 		if item.ETag != "" {
 			dst["Etag"] = []string{item.ETag}
@@ -4913,17 +5109,10 @@ func (s *ProxyServer) sendCachedAssetResponseFast(w io.Writer, item *cache.Cache
 			dst["Last-Modified"] = []string{item.LastModified}
 		}
 		if item.ContentEncoding != "" {
-			dst["Content-Encoding"] = []string{item.ContentEncoding}
+			dst["Content-Encoding"] = cachedContentEncodingSlice(item.ContentEncoding)
 		}
 		dst["Access-Control-Allow-Origin"] = hdrAllowAllOrigin
-		switch s.getCacheControlHeader(urlPath) {
-		case "no-cache":
-			dst["Cache-Control"] = hdrCacheNoCache
-		case "public, max-age=31536000, immutable":
-			dst["Cache-Control"] = hdrCacheImmutable
-		default:
-			dst["Cache-Control"] = hdrCacheDefaultSWR
-		}
+		dst["Cache-Control"] = s.getCacheControlHeaderSlice(urlPath)
 		dst["Content-Length"] = []string{strconv.FormatInt(contentLen, 10)}
 		hw.rw.WriteHeader(http.StatusOK)
 		if !isHead && len(item.Data) > 0 {

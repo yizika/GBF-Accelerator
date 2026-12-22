@@ -10,14 +10,14 @@
 [![Go](https://img.shields.io/badge/Go-1.27%2B-blue.svg?logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20(nogui)%20%7C%20Android-informational.svg)]()
 [![CI](https://github.com/Sagisawa/GBF-Accelerator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Sagisawa/GBF-Accelerator/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
 GBF-Accelerator は、ローカルの RAM / SSD 階層化キャッシュと HTTP/2 多重化接続を活用し、ゲームの静的アセット（キャラ立ち絵、音声、戦闘アニメーション、スクリプト）をローカルにキャッシュするプロキシツールです。重複ダウンロードを削減してアセット読み込みの遅延を大幅に短縮し、CDN の帯域負荷を軽減します。
 同時に、ゲームの動的 API（戦闘、編成、ガチャ、リザルトなど）には独立した HTTP/1.1 Keep-Alive 専用接続プールを提供し、業務セマンティクスへの介入を一切行わない完全な透過プロキシ（Transparent Proxy）転送を行います。
 
 > 📥 **完成版のダウンロード**: [GitHub Releases](https://github.com/Sagisawa/GBF-Accelerator/releases) から最新のポータブルパッケージを入手できます：
-> - **Windows**: `GBF_Accelerator_v2.6.1_GUI.zip` を解凍して即実行可能。
-> - **macOS**: `GBF_Accelerator_v2.6.1_macOS_universal2.zip`（Intel / Apple Silicon 両対応の Universal 2 バイナリ）。
+> - **Windows**: `GBF_Accelerator_v2.6.2_GUI.zip` を解凍して即実行可能。
+> - **macOS**: `GBF_Accelerator_v2.6.2_macOS_universal2.zip`（Intel / Apple Silicon 両対応の Universal 2 バイナリ）。
 > - **Android**: **Root（LSPosed）** および **非Root（PC内蔵パッチャー）** の両方に対応。
 > - バージョン別の変更履歴は [CHANGELOG.md](CHANGELOG.md) をご覧ください。
 
@@ -168,7 +168,7 @@ flowchart TD
 - **パッチ済み APK の自動認識と更新**:
   - 過去バージョンでパッチ済みの APK をそのまま再投入して、最新コアへワンクリック更新が可能。
 - **Root / LSPosed モジュール**:
-  - `GBF_Accelerator_v2.6.1_Xposed_arm64.apk` を LSPosed で有効化し、SkyLeap を対象に指定するだけで、APK の改造なしに即座に利用可能。
+  - `GBF_Accelerator_v2.6.2_Xposed_arm64.apk` を LSPosed で有効化し、SkyLeap を対象に指定するだけで、APK の改造なしに即座に利用可能。
 - **省電力とプロセス仕様**:
   - モバイルコアはバッテリー消費を抑えるため RAM キャッシュとプリフェッチを初期状態でオフに設定。
   - *Android プロセス凍結の注意点*: Android の cgroup v2 freezer 機構により、アプリがバックグラウンドに回ると内蔵コアが一時停止します。同一端末で複数の対応ブラウザを切り替える際は、前のブラウザをタスクスイッチャーで上スワイプして完全に終了させてください。
@@ -201,7 +201,7 @@ flowchart TD
 ### 方法 1: 完成版ポータブル版を使用（推奨）
 
 #### Windows の場合
-1. [Releases ページ](https://github.com/Sagisawa/GBF-Accelerator/releases) から `GBF_Accelerator_v2.6.1_GUI.zip` をダウンロード。
+1. [Releases ページ](https://github.com/Sagisawa/GBF-Accelerator/releases) から `GBF_Accelerator_v2.6.2_GUI.zip` をダウンロード。
 2. 日本語やスペースを含まない任意のフォルダ（例: `D:\GBF_Accelerator\`）に解凍。
 3. **上流プロキシの確認**: Clash 等のプロキシが起動していることを確認（または設定で「ダイレクト接続」を有効化）。
 4. **起動**: `GBF_Accelerator.exe` を実行。
@@ -216,7 +216,7 @@ flowchart TD
 7. **プレイ開始**: ブラウザで `https://game.granbluefantasy.jp` を開いてプレイを開始します。
 
 #### macOS の場合
-1. `GBF_Accelerator_v2.6.1_macOS_universal2.zip` をダウンロードし、`GBF_Accelerator.app` を「アプリケーション」フォルダに移動。
+1. `GBF_Accelerator_v2.6.2_macOS_universal2.zip` をダウンロードし、`GBF_Accelerator.app` を「アプリケーション」フォルダに移動。
    > 💡 *Gatekeeper*: 開発者未確認の警告が出た場合は、右クリックして「開く」を選択するか、ターミナルで `xattr -cr /Applications/GBF_Accelerator.app` を実行してください。
 2. アプリを起動するとメニューバーに常駐します。
 3. メニューバーアイコンからコンソールを開き、「ルート証明書をインストール」を実行（Mac のパスワードまたは Touch ID で許可）。
@@ -232,7 +232,7 @@ flowchart TD
 5. スマホ上で VPN ツール（Clash 等）を接続し、パッチ版 SkyLeap を開きます。
 
 ##### 方法 B: Root / LSPosed
-1. `GBF_Accelerator_v2.6.1_Xposed_arm64.apk` をダウンロードしてインストール。
+1. `GBF_Accelerator_v2.6.2_Xposed_arm64.apk` をダウンロードしてインストール。
 2. LSPosed でモジュールを有効化し、SkyLeap を対象にチェック。
 3. SkyLeap を再起動します。
 
@@ -372,3 +372,9 @@ go vet ./...
 - **対象ドメインの厳密な限定**: PAC スクリプトは GBF 公式ドメインおよび Akamai CDN に限定され、無関係な一般通信には一切干渉しません。
 - **業務セマンティクスの完全透過**: すべての動的 API やハートビート通信は無改変でパススルーされます。
 - **免責事項**: 本ツールはオープンソースのネットワーク最適化および静的キャッシュツールです。ゲームデータ、スクリプト、メモリの改ざんは行いません。Cygames の利用規約を遵守し、自己責任でご使用ください。
+
+---
+
+## ライセンス
+
+- 本ライセンス更新以降（今後のリリースを含む）の **GBF-Accelerator** 本体は **GNU Affero General Public License v3.0 (AGPL-3.0)** のもとで公開されています（詳細は [LICENSE](LICENSE) を参照してください）。既リリース版および既存のコミュニティ貢献ドキュメント（`docs/MAC_LINUX_NOGUI.md` 等）には引き続き `MIT` ライセンスが適用され、Android パッチツールチェーンの権利表記は `THIRD_PARTY_LICENSES.md` に従います。
