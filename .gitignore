@@ -18,6 +18,7 @@ bin/
 /certs/
 config.json
 direct-observations.json
+dns-observations.json
 .observations-*.tmp
 GBF-observations-*.json
 /cache/

@@ -41,6 +41,7 @@ type upstreamClients struct {
 	asset *http.Client
 	proxy string
 	peers *directPeers
+	googleDNS *dnsCache
 }
 
 func (u *upstreamClients) closeIdle() {
@@ -79,6 +80,7 @@ type ProxyServer struct {
 	upstreamProxy       atomic.Pointer[string]
 	dnsCache            *dnsCache
 	observations        *directObservations
+	dnsHistory          *dnsHistory
 	passthroughTLSCache tls.ClientSessionCache
 	failover      *failoverManager
 	failoverNotifyFn func(title, message string)
@@ -286,10 +288,23 @@ func (s *ProxyServer) updateClients(c *config.Config) {
 		backupProxy = ""
 	}
 
-	newPrimary := buildUpstreamClientsWithDialer(c, primaryProxy, s.directDialContext)
+	primaryDial := s.directDialContext
+	var googleDNS *dnsCache
+	if c.DirectMode && c.DirectGoogleDNS {
+		// Isolate cached answers and in-flight refreshes from the system resolver.
+		if oldPrimary != nil {
+			googleDNS = oldPrimary.googleDNS
+		}
+		if googleDNS == nil {
+			googleDNS = newDNSCacheWithSWR(defaultDNSCacheTTL, defaultDNSCacheHardTTL, defaultDNSCacheMaxEntries)
+		}
+		primaryDial = s.googleDirectDialer(googleDNS)
+	}
+	newPrimary := buildUpstreamClientsWithDialer(c, primaryProxy, primaryDial)
+	newPrimary.googleDNS = googleDNS
 	if c.DirectMode {
 		// Keep observations across unrelated settings changes, never across a proxy session.
-		if oldPrimary != nil && oldPrimary.peers != nil {
+		if oldPrimary != nil && oldPrimary.peers != nil && oldPrimary.googleDNS == googleDNS {
 			newPrimary.peers = oldPrimary.peers
 		} else {
 			newPrimary.peers = &directPeers{}

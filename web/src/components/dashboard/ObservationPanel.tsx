@@ -204,7 +204,7 @@ export function ObservationDetails({ report, peers }: { report?: ObservationRepo
 
 function ObservationEntry({ row, latest, last }: { row: ObservationRow; latest?: DirectPeer; last: string }) {
   const { t } = useI18n()
-  const region = row.region === 'HK' ? 'peerHK' : row.region === 'JP' ? 'peerJP' : 'peerUnknown'
+  const region = row.region ? 'peer' + row.region : 'peerUnknown'
   const cell = (label: string, value: number, count?: number) => (
     <div className="text-left sm:text-right tnum">
       <span className="sm:hidden text-[11px] text-label-tertiary mr-2">{t(key + label)}</span>

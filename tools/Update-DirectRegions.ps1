@@ -22,7 +22,7 @@ try {
     $rows = 0
     try {
         while (($line = $reader.ReadLine()) -ne $null) {
-            if ($line.EndsWith(',HK') -or $line.EndsWith(',JP')) {
+            if ($line -cmatch ',(HK|JP|DE|FR|NL|SG)$') {
                 $writer.WriteLine($line)
                 $rows++
             }
@@ -31,5 +31,5 @@ try {
     if (!$rows) { throw 'Missing region records' }
     $outputPath = Join-Path $PSScriptRoot '../engine/control/direct_regions.csv.gz'
     [IO.File]::WriteAllBytes($outputPath, $compressed.ToArray())
-    Write-Output "Wrote $rows HK/JP ranges to $outputPath"
+    Write-Output "Wrote $rows HK/JP/DE/FR/NL/SG ranges to $outputPath"
 } finally { $inputFile.Dispose(); $csv.Dispose(); $compressed.Dispose() }

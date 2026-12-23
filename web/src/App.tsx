@@ -566,6 +566,17 @@ export const App: React.FC = () => {
       }
     })
   }
+  const handleDNSChange = (key: 'direct_google_dns' | 'dns_probe', enabled: boolean) =>
+    runConfigAction(key, async () => {
+      try {
+        await applyConfig({ [key]: enabled })
+        setConfig(prev => ({ ...prev, [key]: enabled }))
+        loadState()
+      } catch (e: any) {
+        showToast(t('cards.upstream.dnsFailed', { error: e.message }), 'error')
+      }
+    })
+
   // Toggle Shimakaze Mode
   const handleToggleShimakaze = async () => {
     const current = Boolean(config.shimakaze_mode ?? false)
@@ -1390,6 +1401,9 @@ export const App: React.FC = () => {
                       onProbeBackupUpstream={handleProbeBackupUpstream}
                       onSaveFailover={handleSaveFailover}
                       onToggleDirect={handleToggleDirect}
+                      googleDNS={Boolean(config.direct_google_dns ?? status?.direct_google_dns)}
+                      dnsProbe={Boolean(config.dns_probe ?? status?.dns_probe)}
+                      onDNSChange={handleDNSChange}
                       onToggleShimakaze={handleToggleShimakaze}
                       onSavePort={handleSavePort}
                       onResetPort={handleResetPort}

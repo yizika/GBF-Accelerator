@@ -463,6 +463,9 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 	case "/api/direct/observations":
 		c.handleDirectObservations(w, req)
 		return
+	case "/api/direct/dns":
+		c.handleDNSHistory(w, req)
+		return
 	case "/api/config":
 		if req.Method == http.MethodGet {
 			c.handleGetConfig(w, req)
@@ -962,6 +965,8 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		"asset_upstream_proxy":           cfg.AssetUpstreamProxy,
 		"effective_asset_upstream_proxy": cfg.GetEffectiveAssetUpstreamProxy(),
 		"direct_mode":                    cfg.DirectMode,
+		"direct_google_dns":              cfg.DirectGoogleDNS,
+		"dns_probe":                      cfg.DNSProbe,
 		"direct_peers":                   directPeers,
 		"observation_enabled":            c.proxySrv != nil && c.proxySrv.ObservationEnabled(),
 		"observation_storage_error":      c.proxySrv != nil && c.proxySrv.ObservationStorageError(),
@@ -1159,6 +1164,22 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 	}
 	if val, ok := patch["direct_mode"].(bool); ok {
 		candidate.DirectMode = val
+	}
+	if raw, exists := patch["direct_google_dns"]; exists {
+		val, ok := raw.(bool)
+		if !ok {
+			c.sendJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid direct_google_dns"})
+			return
+		}
+		candidate.DirectGoogleDNS = val
+	}
+	if raw, exists := patch["dns_probe"]; exists {
+		val, ok := raw.(bool)
+		if !ok {
+			c.sendJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid dns_probe"})
+			return
+		}
+		candidate.DNSProbe = val
 	}
 	if val, ok := patch["verify_upstream_tls"].(bool); ok {
 		candidate.VerifyUpstreamTLS = val

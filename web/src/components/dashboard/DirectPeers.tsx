@@ -8,7 +8,7 @@ import { ObservationPanel } from './ObservationPanel'
 
 function PeerAddress({ peer }: { peer: DirectPeer }) {
   const { t } = useI18n()
-  const key = peer.region === 'HK' ? 'peerHK' : peer.region === 'JP' ? 'peerJP' : 'peerUnknown'
+  const key = peer.region ? 'peer' + peer.region : 'peerUnknown'
   return (
     <>
       <code className="min-w-0 flex-1 font-mono tnum text-label-primary select-text break-all">{peer.ip}</code>

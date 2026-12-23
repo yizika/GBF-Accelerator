@@ -1,7 +1,7 @@
 export interface DirectPeer {
   host: string;
   ip: string;
-  region: 'HK' | 'JP' | '';
+  region: 'HK' | 'JP' | 'DE' | 'FR' | 'NL' | 'SG' | '';
   last_seen: string;
 }
 
@@ -43,6 +43,8 @@ export interface RuntimeStatus {
   asset_upstream_proxy?: string;
   effective_asset_upstream_proxy?: string;
   direct_mode: boolean;
+  direct_google_dns?: boolean;
+  dns_probe?: boolean;
   direct_peers?: { game: DirectPeer[]; assets: DirectPeer[] } | null;
   observation_enabled?: boolean;
   observation_storage_error?: boolean;

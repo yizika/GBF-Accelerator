@@ -8,6 +8,7 @@ import { Button } from '../common/Button'
 import { SettingToggleRow, ToggleSwitch } from '../common/ToggleSwitch'
 import { InfoTip } from '../common/InfoTip'
 import { DirectPeers } from './DirectPeers'
+import { DNSPanel } from './DNSPanel'
 
 export interface UpstreamCardProps {
   status: RuntimeStatus | null
@@ -41,6 +42,9 @@ export interface UpstreamCardProps {
   onProbeBackupUpstream: () => void
   onSaveFailover: () => void
   onToggleDirect: () => void
+  googleDNS: boolean
+  dnsProbe: boolean
+  onDNSChange: (key: 'direct_google_dns' | 'dns_probe', enabled: boolean) => void
   onToggleShimakaze: () => void
   onSavePort: () => void
   onResetPort: () => void
@@ -80,6 +84,9 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
   onProbeBackupUpstream,
   onSaveFailover,
   onToggleDirect,
+  googleDNS,
+  dnsProbe,
+  onDNSChange,
   onToggleShimakaze,
   onSavePort,
   onResetPort,
@@ -391,6 +398,8 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
               <DirectPeers peers={status.direct_peers} observing={status.observation_enabled} storageError={status.observation_storage_error} />
             )}
           </SettingToggleRow>
+
+          <DNSPanel google={googleDNS} probe={dnsProbe} onChange={onDNSChange} disabled={Boolean(loadingAction)} />
 
           <SettingToggleRow
             label={t('cards.upstream.shimakazeShort')}

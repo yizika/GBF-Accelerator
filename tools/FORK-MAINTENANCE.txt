@@ -27,12 +27,16 @@ Local patches to preserve:
   Keep the API replay guard, prefetch exclusion and cache hit tests intact.
   Stage telemetry and observation history can be disabled independently. Prefetch
   may update recent addresses but must never contribute to either timing series.
+- Direct-only Google DNS is opt-in. Keep its cache separate and preserve system
+  lookup for proxies and safety checks. Independent optional DNS comparison checks
+  two fixed GBF names every five minutes, even in proxy mode. Never package
+  dns-observations.json or use its results for automatic routing.
 - Custom packaging and maintenance instructions.
 
 Offline region data
 DB-IP Country Lite, December 2026, https://db-ip.com/db/download/ip-to-country-lite
 CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
-The embedded table contains only the HK and JP ranges, filtered and recompressed.
+The embedded table contains only HK, JP, SG, DE, FR and NL ranges, filtered and recompressed.
 Results are approximate and cannot establish the location of the game origin.
 To refresh, download the compressed Country Lite CSV and check the publisher's
 digest for the uncompressed CSV. Run from the repository root in PowerShell:

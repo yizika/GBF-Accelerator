@@ -311,6 +311,8 @@ func main() {
 	proxySrv := proxy.NewProxyServer(cfgMgr, certMgr, cacheMgr, stats)
 	closeObservations := proxySrv.StartDirectObservations(baseDir)
 	defer closeObservations()
+	closeDNSHistory := proxySrv.StartDNSHistory(baseDir)
+	defer closeDNSHistory()
 	notifier := &failoverNotifier{}
 	proxySrv.SetFailoverNotifyFunc(notifier.Notify)
 

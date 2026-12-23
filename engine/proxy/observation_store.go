@@ -214,6 +214,10 @@ func (o *directObservations) flush() {
 }
 
 func saveObservations(path string, state observationFileData) error {
+	return saveLocalHistory(path, state)
+}
+
+func saveLocalHistory(path string, state any) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".observations-*.tmp")
 	if err != nil {
 		return err

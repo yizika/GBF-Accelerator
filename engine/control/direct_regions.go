@@ -14,7 +14,7 @@ import (
 	"gbf-proxy/proxy"
 )
 
-// DB-IP Country Lite, 2026-12, filtered to HK and JP (CC BY 4.0).
+// DB-IP Country Lite, 2026-12, filtered to HK/JP/DE/FR/NL/SG (CC BY 4.0).
 // https://db-ip.com/db/download/ip-to-country-lite
 // Regenerate with tools/Update-DirectRegions.ps1. No remote lookups.
 //
@@ -40,7 +40,12 @@ var directRegions = sync.OnceValue(func() []regionRange {
 		end, code, _ := strings.Cut(rest, ",")
 		first, err1 := netip.ParseAddr(start)
 		last, err2 := netip.ParseAddr(end)
-		if err1 != nil || err2 != nil || (code != "HK" && code != "JP") ||
+		switch code {
+		case "HK", "JP", "DE", "FR", "NL", "SG":
+		default:
+			return nil
+		}
+		if err1 != nil || err2 != nil ||
 			first.BitLen() != last.BitLen() || last.Less(first) ||
 			(len(ranges) > 0 && !ranges[len(ranges)-1].last.Less(first)) {
 			return nil
