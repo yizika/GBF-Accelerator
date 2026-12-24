@@ -453,6 +453,7 @@ func (s *ProxyServer) directDialContext(ctx context.Context, network, addr strin
 			return ips, nil
 		}
 	}
+	start := time.Now()
 	ips, lErr := cache.lookup(ctx, trimmed, resolveFn)
 	if lErr != nil || len(ips) == 0 {
 		return d.DialContext(ctx, network, addr)
@@ -461,5 +462,5 @@ func (s *ProxyServer) directDialContext(ctx context.Context, network, addr strin
 	if cache != nil {
 		onDialResult = cache.recordDialResult
 	}
-	return dialHappyEyeballs(ctx, d, network, port, ips, onDialResult)
+	return dialObserved(ctx, d, network, port, ips, onDialResult, start, dialStage{Source:"system"})
 }

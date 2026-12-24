@@ -30,7 +30,10 @@ Local patches to preserve:
 - Direct-only Google DNS is opt-in. Keep its cache separate and preserve system
   lookup for proxies and safety checks. Independent optional DNS comparison checks
   two fixed GBF names every five minutes, even in proxy mode. Never package
-  dns-observations.json or use its results for automatic routing.
+  dns-observations.json or use its results for automatic routing. Both Google
+  paths use A-only queries with a single transient retry inside 1.5 seconds.
+  Never store a system fallback answer in the Google cache. Keep connection
+  observations scoped to matching foreground sockets and the telemetry settings.
 - Custom packaging and maintenance instructions.
 
 Offline region data

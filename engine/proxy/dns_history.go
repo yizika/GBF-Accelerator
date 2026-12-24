@@ -3,7 +3,9 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -25,17 +27,20 @@ const (
 )
 
 type DNSAnswers struct {
-	IPs   []netip.Addr `json:"ips,omitempty"`
-	Error string       `json:"error,omitempty"`
+	IPs      []netip.Addr `json:"ips,omitempty"`
+	Error    string       `json:"error,omitempty"`
+	LookupMS uint16       `json:"lookup_ms,omitempty"`
+	Retried  bool         `json:"retried,omitempty"`
 }
 type DNSPair struct {
 	System DNSAnswers `json:"system"`
 	Google DNSAnswers `json:"google"`
 }
 type DNSRound struct {
-	At     time.Time `json:"at"`
-	Game   DNSPair   `json:"game"`
-	Assets DNSPair   `json:"assets"`
+	At         time.Time `json:"at"`
+	GoogleIPv4 bool      `json:"google_ipv4,omitempty"`
+	Game       DNSPair   `json:"game"`
+	Assets     DNSPair   `json:"assets"`
 }
 
 type dnsHistory struct {
@@ -45,10 +50,22 @@ type dnsHistory struct {
 	failed bool
 }
 
-func probeAnswers(ctx context.Context, host string, lookup dnsLookup) DNSAnswers {
-	ips, err := lookup(ctx, host)
+func probeAnswers(ctx context.Context, host string, lookup dnsLookup, google bool) (result DNSAnswers) {
+	start := time.Now()
+	var ips []net.IP
+	var err error
+	var retried bool
+	if google {
+		ips, retried, err = googleA(ctx, host, lookup)
+	} else {
+		ips, err = lookup(ctx, host)
+	}
+	defer func() {
+		result.LookupMS = elapsedMS(time.Since(start))
+		result.Retried = retried
+	}()
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
 			return DNSAnswers{Error: "timeout"}
 		}
 		return DNSAnswers{Error: "failed"}
@@ -72,11 +89,11 @@ func probeAnswers(ctx context.Context, host string, lookup dnsLookup) DNSAnswers
 func probeDNS(ctx context.Context, system, google dnsLookup) DNSRound {
 	ctx, cancel := context.WithTimeout(ctx, googleDNSTimeout)
 	defer cancel()
-	row := DNSRound{At: time.Now().UTC()}
+	row := DNSRound{At: time.Now().UTC(), GoogleIPv4: true}
 	var wg sync.WaitGroup
 	for host, pair := range map[string]*DNSPair{observedGame: &row.Game, probeAsset: &row.Assets} {
-		wg.Go(func() { pair.System = probeAnswers(ctx, host, system) })
-		wg.Go(func() { pair.Google = probeAnswers(ctx, host, google) })
+		wg.Go(func() { pair.System = probeAnswers(ctx, host, system, false) })
+		wg.Go(func() { pair.Google = probeAnswers(ctx, host, google, true) })
 	}
 	wg.Wait()
 	return row

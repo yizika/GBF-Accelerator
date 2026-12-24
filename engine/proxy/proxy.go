@@ -650,7 +650,7 @@ func (s *ProxyServer) tracedRequest(req *http.Request) *http.Request {
 	return s.traceAsset(req, nil, s.telemetryEnabled())
 }
 
-func (s *ProxyServer) attachUpstreamStageTrace(trace *httptrace.ClientTrace) {
+func (s *ProxyServer) attachUpstreamStageTrace(trace *httptrace.ClientTrace, ctx context.Context) {
 	if trace == nil || s.stats == nil {
 		return
 	}
@@ -691,7 +691,9 @@ func (s *ProxyServer) attachUpstreamStageTrace(trace *httptrace.ClientTrace) {
 	trace.TLSHandshakeDone = func(_ tls.ConnectionState, err error) {
 		if err == nil {
 			if start := tlsStart.Swap(0); start > 0 {
-				s.stats.RecordUpstreamTLS(time.Duration(monoOffset() - start))
+				duration := time.Duration(monoOffset() - start)
+				s.stats.RecordUpstreamTLS(duration)
+				recordHandshake(ctx, duration)
 			}
 		}
 	}
@@ -722,7 +724,7 @@ func (s *ProxyServer) traceAsset(req *http.Request, peers *directPeers, telemetr
 		},
 	}
 	if telemetry {
-		s.attachUpstreamStageTrace(trace)
+		s.attachUpstreamStageTrace(trace, req.Context())
 	}
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 }
@@ -825,7 +827,7 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Cli
 		},
 	}
 	if telEnabled {
-		s.attachUpstreamStageTrace(trace)
+		s.attachUpstreamStageTrace(trace, req.Context())
 	}
 	tracedReq = req.WithContext(httptrace.WithClientTrace(attemptCtx, trace))
 	return tracedReq, cancelAttempt

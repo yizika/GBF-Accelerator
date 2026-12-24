@@ -5,10 +5,14 @@ import { SettingToggleRow } from '../common/ToggleSwitch'
 import { InsetPanel } from '../common/Card'
 import type { DirectPeer } from '../../types'
 
-type Answers = { ips?: string[]; error?: 'timeout' | 'empty' | 'failed' }
+type Answers = { ips?: string[]; error?: 'timeout' | 'empty' | 'failed'; lookup_ms?: number; retried?: boolean }
 type Pair = { system: Answers; google: Answers }
-type Round = { at: string; game: Pair; assets: Pair }
+type Round = { at: string; game: Pair; assets: Pair; google_ipv4?: boolean }
+type Counts = { total: number; timeout: number; retried: number; recovered: number }
 type History = {
+  legacy?: Counts
+  ipv4?: Counts
+  connections?: { total: number; google: number; fallback: number; retried: number; tcp_ms: number; tls_ms: number }
   recent: Round[]
   total: number
   changes: number
@@ -80,6 +84,7 @@ export function DNSPanel({ google, probe, disabled, onChange }: Props) {
 
 export function DNSResults({ history }: { history: History }) {
   const { t, language } = useI18n()
+  const { legacy, ipv4, connections } = history
   const fmt = new Intl.DateTimeFormat(language === 'zh' ? 'zh-CN' : language === 'ja' ? 'ja-JP' : 'en-US',
     { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
   const answers = (data: Answers) => data.error
@@ -96,7 +101,12 @@ export function DNSResults({ history }: { history: History }) {
       {(['system', 'google'] as const).map(source =>
         <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-2" key={source}>
           <span className="w-14">{source === 'system' ? t(key + 'dnsSystem') : 'Google'}</span>
-          <div>{answers(r[host][source])}</div>
+          <div>
+            {answers(r[host][source])}
+            {r[host][source].lookup_ms != null && <div className="tnum text-[11px]">
+              {r[host][source].lookup_ms} ms{r[host][source].retried && ' · ' + t(key + 'dnsRetried')}
+            </div>}
+          </div>
         </div>
       )}
     </div>
@@ -104,13 +114,22 @@ export function DNSResults({ history }: { history: History }) {
   return <>
     {history.storage_error && <p role="alert">{t(key + 'dnsStorage')}</p>}
     <p>{t(key + 'dnsStats', { total: history.total, changes: history.changes })}</p>
+    {ipv4 && ipv4.total > 0 && <div className="space-y-1 tnum">
+      <p className="font-medium text-label-primary">{t(key + 'dnsV4Rate', ipv4)}</p>
+      <p>{t(key + 'dnsRetryStats', ipv4)}</p>
+    </div>}
+    {legacy && legacy.total > 0 && <p className="tnum">{t(key + 'dnsOldRate', legacy)}</p>}
+    {connections && connections.total > 0 && <div className="hairline-t pt-2 space-y-1 tnum">
+      <p className="font-medium text-label-primary">{t(key + 'dnsConnections', connections)}</p>
+      <p>{t(key + 'dnsTimes', { tcp: connections.tcp_ms, tls: connections.tls_ms || '—' })}</p>
+    </div>}
     {history.recent.map((r, i) => i === 0
       ? <div className="hairline-t pt-2" key={r.at}>
-          <time dateTime={r.at} className="tnum font-medium">{fmt.format(new Date(r.at))}</time>
+          <time dateTime={r.at} className="tnum font-medium">{fmt.format(new Date(r.at))} · Google {r.google_ipv4 ? 'IPv4' : 'IPv4 + IPv6'}</time>
           {row(r)}
         </div>
       : <details className="hairline-t pt-1" key={r.at}>
-          <summary className="cursor-pointer tnum">{fmt.format(new Date(r.at))}</summary>
+          <summary className="cursor-pointer tnum">{fmt.format(new Date(r.at))} · Google {r.google_ipv4 ? 'IPv4' : 'IPv4 + IPv6'}</summary>
           {row(r)}
         </details>
     )}

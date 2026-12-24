@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 )
 
 // DirectPeer is a destination actually used by a GBF HTTPS request. No URL,
@@ -22,9 +23,11 @@ type DirectPeer struct {
 const peerLimit = 4
 
 type directPeers struct {
-	mu     sync.Mutex
-	game   []DirectPeer
-	assets []DirectPeer
+	mu        sync.Mutex
+	game      []DirectPeer
+	assets    []DirectPeer
+	lastGame  weak.Pointer[tls.Conn]
+	lastAsset weak.Pointer[tls.Conn]
 }
 
 // Associate the trace with the selected client, not a later config snapshot.
@@ -50,6 +53,25 @@ func (s *ProxyServer) doAssetRequest(client *http.Client, req *http.Request) (*h
 // GotConn covers both new and reused connections. The TLS name follows the
 // actual connection even when an asset redirects to a different host.
 func (p *directPeers) record(conn net.Conn) DirectPeer {
+	// Avoid re-reading TLS state and classifying the host on a reused
+	// connection. Weak references never keep retired connections alive.
+	tc, _ := conn.(*tls.Conn)
+	if tc != nil {
+		p.mu.Lock()
+		var head []DirectPeer
+		if p.lastGame.Value() == tc {
+			head = p.game
+		} else if p.lastAsset.Value() == tc {
+			head = p.assets
+		}
+		if len(head) > 0 {
+			head[0].LastSeen = time.Now()
+			peer := head[0]
+			p.mu.Unlock()
+			return peer
+		}
+		p.mu.Unlock()
+	}
 	tlsConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
 	if !ok {
 		return DirectPeer{}
@@ -75,6 +97,11 @@ func (p *directPeers) record(conn net.Conn) DirectPeer {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if list == &p.game {
+		p.lastGame = weak.Make(tc)
+	} else {
+		p.lastAsset = weak.Make(tc)
+	}
 	peers := *list
 	i := 0
 	for i < len(peers) && peers[i].IP != ip {

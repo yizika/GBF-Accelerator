@@ -43,6 +43,7 @@ type requestSample struct {
 	calls        int
 	peer         DirectPeer
 	reused       bool
+	dial         *pendingDial
 }
 
 func (s *ProxyServer) observeDirect(req *http.Request, client *http.Client) (*http.Request, *requestSample) {
@@ -66,6 +67,9 @@ func (p *directPeers) gotConn(req *http.Request, info httptrace.GotConnInfo) {
 	if sample, _ := req.Context().Value(observationKey{}).(*requestSample); sample != nil {
 		sample.mu.Lock()
 		sample.calls++
+		if !info.Reused && sample.dial != nil {
+			sample.dial.match(info.Conn)
+		}
 		sample.peer, sample.reused = peer, info.Reused
 		sample.mu.Unlock()
 	}
@@ -88,6 +92,10 @@ func (a *requestSample) finish(s *ProxyServer, resp *http.Response, err error) {
 	}
 	a.mu.Lock()
 	calls, peer, reused := a.calls, a.peer, a.reused
+	var stage dialStage
+	if a.dial != nil && a.dial.matched {
+		stage = a.dial.stage
+	}
 	a.mu.Unlock()
 	if calls > 1 || (calls == 1 && peer.Host != a.host) {
 		return
@@ -116,4 +124,7 @@ func (a *requestSample) finish(s *ProxyServer, resp *http.Response, err error) {
 	// pool wait, TCP and TLS. No reads of the response body or extra requests.
 	s.observations.record(end, observationID{a.host, ip, a.method}, reused, err != nil,
 		elapsedMS(peer.LastSeen.Sub(a.started)), elapsedMS(end.Sub(a.started)))
+	if calls == 1 && !reused && stage.Source != "" {
+		s.observations.recordConnection(connectionSample{stage, peer.LastSeen.UTC(), a.host, ip})
+	}
 }

@@ -40,22 +40,24 @@ type observationBin struct {
 func (b *observationBin) count() int { return len(b.Cold) + len(b.Warm) + b.Failed }
 
 type observationFileData struct {
-	Version int              `json:"version"`
-	Paused  bool             `json:"paused"`
-	Trimmed int64            `json:"trimmed,omitempty"`
-	Bins    []observationBin `json:"bins"`
+	Version     int                `json:"version"`
+	Paused      bool               `json:"paused"`
+	Trimmed     int64              `json:"trimmed,omitempty"`
+	Bins        []observationBin   `json:"bins"`
+	Connections []connectionSample `json:"connections,omitempty"`
 }
 
 type directObservations struct {
-	paused     atomic.Bool
-	saveFailed atomic.Bool
-	mu         sync.Mutex
-	bins       []observationBin
-	total      int
-	trimmed    int64
-	dirty      bool
-	path       string
-	saveMu     sync.Mutex
+	paused      atomic.Bool
+	saveFailed  atomic.Bool
+	mu          sync.Mutex
+	bins        []observationBin
+	connections []connectionSample
+	total       int
+	trimmed     int64
+	dirty       bool
+	path        string
+	saveMu      sync.Mutex
 }
 
 // StartDirectObservations is called once before listeners start. This lifetime
@@ -104,8 +106,14 @@ func (o *directObservations) load(now time.Time) error {
 		return err
 	}
 	var saved observationFileData
-	if len(data) > maxFile || json.Unmarshal(data, &saved) != nil || saved.Version != 1 || len(saved.Bins) > observationBinLimit {
+	if len(data) > maxFile || json.Unmarshal(data, &saved) != nil || saved.Version != 1 || len(saved.Bins) > observationBinLimit || len(saved.Connections) > maxConnectionSamples {
 		return fmt.Errorf("invalid observation history")
+	}
+	for _, r := range saved.Connections {
+		if !observationTarget(r.Host, "GET") || !observationIP(r.IP) || r.At.IsZero() || r.TCPMS == 0 ||
+			(r.Source != "google" && r.Source != "fallback" && r.Source != "system") {
+			return fmt.Errorf("invalid connection sample")
+		}
 	}
 	var last int64
 	count := 0
@@ -124,6 +132,8 @@ func (o *directObservations) load(now time.Time) error {
 	o.paused.Store(saved.Paused)
 	o.trimmed = saved.Trimmed
 	o.bins, o.total = saved.Bins, count
+	o.connections = saved.Connections
+	o.pruneConnectionsLocked(now)
 	o.pruneLocked(now.Unix() / 60)
 	return nil
 }
@@ -188,6 +198,17 @@ func (o *directObservations) record(now time.Time, id observationID, reused, fai
 	o.pruneLocked(minute)
 }
 
+func (o *directObservations) pruneConnectionsLocked(now time.Time) {
+	before := len(o.connections)
+	cutoff := now.Add(-probeRetention)
+	o.connections = slices.DeleteFunc(o.connections, func(s connectionSample) bool {
+		return !s.At.After(cutoff) || s.At.After(now)
+	})
+	if len(o.connections) != before {
+		o.dirty = true
+	}
+}
+
 func (o *directObservations) flush() {
 	if o.path == "" {
 		return
@@ -195,12 +216,13 @@ func (o *directObservations) flush() {
 	o.saveMu.Lock()
 	defer o.saveMu.Unlock()
 	o.mu.Lock()
+	o.pruneConnectionsLocked(time.Now())
 	o.pruneLocked(time.Now().Unix() / 60)
 	if !o.dirty {
 		o.mu.Unlock()
 		return
 	}
-	state := observationFileData{1, o.paused.Load(), o.trimmed, slices.Clone(o.bins)}
+	state := observationFileData{1, o.paused.Load(), o.trimmed, slices.Clone(o.bins), slices.Clone(o.connections)}
 	o.dirty = false
 	o.mu.Unlock()
 
