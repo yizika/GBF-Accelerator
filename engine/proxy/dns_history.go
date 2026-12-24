@@ -56,7 +56,7 @@ func probeAnswers(ctx context.Context, host string, lookup dnsLookup, google boo
 	var err error
 	var retried bool
 	if google {
-		ips, retried, err = googleA(ctx, host, lookup)
+		ips, retried, err = queryWithRetry(ctx, host, lookup)
 	} else {
 		ips, err = lookup(ctx, host)
 	}
@@ -87,7 +87,7 @@ func probeAnswers(ctx context.Context, host string, lookup dnsLookup, google boo
 // Run only fixed-name lookups, with no routing fallback, transport cache or
 // game connection. Sorting the sets ignores DNS round-robin order changes.
 func probeDNS(ctx context.Context, system, google dnsLookup) DNSRound {
-	ctx, cancel := context.WithTimeout(ctx, googleDNSTimeout)
+	ctx, cancel := context.WithTimeout(ctx, directDNSTimeout)
 	defer cancel()
 	row := DNSRound{At: time.Now().UTC(), GoogleIPv4: true}
 	var wg sync.WaitGroup

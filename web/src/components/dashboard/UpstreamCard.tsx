@@ -9,6 +9,7 @@ import { SettingToggleRow, ToggleSwitch } from '../common/ToggleSwitch'
 import { InfoTip } from '../common/InfoTip'
 import { DirectPeers } from './DirectPeers'
 import { DNSPanel } from './DNSPanel'
+import type { DNSSettings } from './DirectDNSSettings'
 
 export interface UpstreamCardProps {
   status: RuntimeStatus | null
@@ -42,9 +43,11 @@ export interface UpstreamCardProps {
   onProbeBackupUpstream: () => void
   onSaveFailover: () => void
   onToggleDirect: () => void
-  googleDNS: boolean
+  dnsServer: string
+  dnsIPv4Only: boolean
+  onDirectDNS: (patch: DNSSettings) => void
   dnsProbe: boolean
-  onDNSChange: (key: 'direct_google_dns' | 'dns_probe', enabled: boolean) => void
+  onDNSChange: (key: 'dns_probe', enabled: boolean) => void
   onToggleShimakaze: () => void
   onSavePort: () => void
   onResetPort: () => void
@@ -84,7 +87,9 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
   onProbeBackupUpstream,
   onSaveFailover,
   onToggleDirect,
-  googleDNS,
+  dnsServer,
+  dnsIPv4Only,
+  onDirectDNS,
   dnsProbe,
   onDNSChange,
   onToggleShimakaze,
@@ -399,7 +404,8 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
             )}
           </SettingToggleRow>
 
-          <DNSPanel google={googleDNS} probe={dnsProbe} onChange={onDNSChange} disabled={Boolean(loadingAction)} />
+          <DNSPanel server={dnsServer} ipv4Only={dnsIPv4Only} onSave={onDirectDNS}
+            probe={dnsProbe} onChange={onDNSChange} disabled={Boolean(loadingAction)} />
 
           <SettingToggleRow
             label={t('cards.upstream.shimakazeShort')}

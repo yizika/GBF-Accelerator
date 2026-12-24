@@ -27,13 +27,14 @@ Local patches to preserve:
   Keep the API replay guard, prefetch exclusion and cache hit tests intact.
   Stage telemetry and observation history can be disabled independently. Prefetch
   may update recent addresses but must never contribute to either timing series.
-- Direct-only Google DNS is opt-in. Keep its cache separate and preserve system
-  lookup for proxies and safety checks. Independent optional DNS comparison checks
-  two fixed GBF names every five minutes, even in proxy mode. Never package
-  dns-observations.json or use its results for automatic routing. Both Google
-  paths use A-only queries with a single transient retry inside 1.5 seconds.
-  Never store a system fallback answer in the Google cache. Keep connection
-  observations scoped to matching foreground sockets and the telemetry settings.
+- The opt-in resolver applies to known GBF hosts on port 443 in direct mode.
+  Keep the default system resolver for proxies and safety checks. Isolate the
+  selected server/family cache from fallback, including background refreshes.
+  Keep legacy direct_google_dns=true mapped to 8.8.8.8 with A-only queries.
+  The optional comparison checks two fixed names via system DNS and Google A
+  every five minutes, even in proxy mode. Never use it for automatic routing.
+  Keep telemetry limited to matched foreground connections. Do not package
+  either history file.
 - Custom packaging and maintenance instructions.
 
 Offline region data

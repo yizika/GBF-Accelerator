@@ -14,6 +14,8 @@ const maxConnectionSamples = 4096
 // WaitMS includes resolver cache and singleflight wait, and any system
 // fallback. TCPMS covers the entire TCP race up to the winning connection.
 type dialStage struct {
+	Resolver    string `json:"resolver,omitempty"`
+	IPv4Only    bool   `json:"ipv4_only,omitempty"`
 	Source      string `json:"source"`
 	GoogleQuery bool   `json:"google_query,omitempty"`
 	Retried     bool   `json:"retried,omitempty"`
@@ -85,12 +87,13 @@ func (o *directObservations) recordConnection(row connectionSample) {
 }
 
 type ConnectionSummary struct {
-	Total    int    `json:"total"`
-	Google   int    `json:"google"`
-	Fallback int    `json:"fallback"`
-	Retried  int    `json:"retried"`
-	TCPMS    uint16 `json:"tcp_ms"`
-	TLSMS    uint16 `json:"tls_ms"`
+	Total     int    `json:"total"`
+	Google    int    `json:"google"`
+	Specified int    `json:"specified"`
+	Fallback  int    `json:"fallback"`
+	Retried   int    `json:"retried"`
+	TCPMS     uint16 `json:"tcp_ms"`
+	TLSMS     uint16 `json:"tls_ms"`
 }
 
 // Disclose only aggregate timings in the on-demand DNS panel. The underlying
@@ -113,6 +116,9 @@ func (s *ProxyServer) ConnectionSummary(since time.Time) ConnectionSummary {
 		switch r.Source {
 		case "google":
 			result.Google++
+			result.Specified++
+		case "specified":
+			result.Specified++
 		case "fallback":
 			result.Fallback++
 		}

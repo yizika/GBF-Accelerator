@@ -43,6 +43,8 @@ export interface RuntimeStatus {
   asset_upstream_proxy?: string;
   effective_asset_upstream_proxy?: string;
   direct_mode: boolean;
+  direct_dns_server?: string;
+  direct_dns_ipv4_only?: boolean;
   direct_google_dns?: boolean;
   dns_probe?: boolean;
   direct_peers?: { game: DirectPeer[]; assets: DirectPeer[] } | null;

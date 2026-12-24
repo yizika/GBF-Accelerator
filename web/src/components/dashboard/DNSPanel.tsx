@@ -3,6 +3,7 @@ import { ChevronDown } from 'lucide-react'
 import { useI18n } from '../../i18n'
 import { SettingToggleRow } from '../common/ToggleSwitch'
 import { InsetPanel } from '../common/Card'
+import { DirectDNSSettings, type DNSSettings } from './DirectDNSSettings'
 import type { DirectPeer } from '../../types'
 
 type Answers = { ips?: string[]; error?: 'timeout' | 'empty' | 'failed'; lookup_ms?: number; retried?: boolean }
@@ -12,7 +13,7 @@ type Counts = { total: number; timeout: number; retried: number; recovered: numb
 type History = {
   legacy?: Counts
   ipv4?: Counts
-  connections?: { total: number; google: number; fallback: number; retried: number; tcp_ms: number; tls_ms: number }
+  connections?: { specified?: number; total: number; google: number; fallback: number; retried: number; tcp_ms: number; tls_ms: number }
   recent: Round[]
   total: number
   changes: number
@@ -20,14 +21,17 @@ type History = {
   storage_error: boolean
 }
 type Props = {
-  google: boolean
+  google?: boolean
+  server?: string
+  ipv4Only?: boolean
+  onSave?: (patch: DNSSettings) => void
   probe: boolean
   disabled: boolean
-  onChange: (key: 'direct_google_dns' | 'dns_probe', enabled: boolean) => void
+  onChange: (key: 'dns_probe', enabled: boolean) => void
 }
 const key = 'cards.upstream.'
 
-export function DNSPanel({ google, probe, disabled, onChange }: Props) {
+export function DNSPanel({ google = false, server = google ? '8.8.8.8' : '', ipv4Only = google, onSave, probe, disabled, onChange }: Props) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [refresh, setRefresh] = useState(0)
@@ -60,8 +64,8 @@ export function DNSPanel({ google, probe, disabled, onChange }: Props) {
   }, [open, probe, refresh])
 
   return <>
-    <SettingToggleRow label={t(key + 'dnsGoogle')} description={t(key + 'dnsGoogleTip')}
-      checked={google} disabled={disabled} onChange={() => onChange('direct_google_dns', !google)} />
+    <DirectDNSSettings key={server + '/' + ipv4Only} server={server} ipv4Only={ipv4Only}
+      disabled={disabled || !onSave} onSave={patch => onSave?.(patch)} />
     <SettingToggleRow label={t(key + 'dnsProbe')} description={t(key + 'dnsProbeTip')}
       checked={probe} disabled={disabled} onChange={() => onChange('dns_probe', !probe)}>
       <button type="button" className="flex items-center gap-1 text-xs text-sys-blue py-1"
@@ -120,7 +124,7 @@ export function DNSResults({ history }: { history: History }) {
     </div>}
     {legacy && legacy.total > 0 && <p className="tnum">{t(key + 'dnsOldRate', legacy)}</p>}
     {connections && connections.total > 0 && <div className="hairline-t pt-2 space-y-1 tnum">
-      <p className="font-medium text-label-primary">{t(key + 'dnsConnections', connections)}</p>
+      <p className="font-medium text-label-primary">{t(key + 'dnsConnections', { ...connections, specified: connections.specified ?? connections.google })}</p>
       <p>{t(key + 'dnsTimes', { tcp: connections.tcp_ms, tls: connections.tls_ms || '—' })}</p>
     </div>}
     {history.recent.map((r, i) => i === 0

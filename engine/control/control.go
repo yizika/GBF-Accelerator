@@ -965,6 +965,8 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		"asset_upstream_proxy":           cfg.AssetUpstreamProxy,
 		"effective_asset_upstream_proxy": cfg.GetEffectiveAssetUpstreamProxy(),
 		"direct_mode":                    cfg.DirectMode,
+		"direct_dns_server":              cfg.DirectDNSServer,
+		"direct_dns_ipv4_only":           cfg.DirectDNSIPv4Only,
 		"direct_google_dns":              cfg.DirectGoogleDNS,
 		"dns_probe":                      cfg.DNSProbe,
 		"direct_peers":                   directPeers,
@@ -1172,6 +1174,10 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 			return
 		}
 		candidate.DirectGoogleDNS = val
+		candidate.DirectDNSServer, candidate.DirectDNSIPv4Only = "", false
+		if val {
+			candidate.DirectDNSServer, candidate.DirectDNSIPv4Only = "8.8.8.8", true
+		}
 	}
 	if raw, exists := patch["dns_probe"]; exists {
 		val, ok := raw.(bool)
@@ -1181,6 +1187,27 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 		}
 		candidate.DNSProbe = val
 	}
+	if raw, exists := patch["direct_dns_server"]; exists {
+		value, ok := raw.(string)
+		server, valid := config.ParseDNSServer(value)
+		if !ok || !valid {
+			c.sendJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid direct_dns_server"})
+			return
+		}
+		candidate.DirectDNSServer = server
+	}
+	if raw, exists := patch["direct_dns_ipv4_only"]; exists {
+		value, ok := raw.(bool)
+		if !ok {
+			c.sendJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid direct_dns_ipv4_only"})
+			return
+		}
+		candidate.DirectDNSIPv4Only = value
+	}
+	if candidate.DirectDNSServer == "" {
+		candidate.DirectDNSIPv4Only = false
+	}
+	candidate.DirectGoogleDNS = candidate.DirectDNSServer == "8.8.8.8" && candidate.DirectDNSIPv4Only
 	if val, ok := patch["verify_upstream_tls"].(bool); ok {
 		candidate.VerifyUpstreamTLS = val
 	}

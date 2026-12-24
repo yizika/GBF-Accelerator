@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gbf-proxy/config"
 )
 
 const (
@@ -110,8 +112,9 @@ func (o *directObservations) load(now time.Time) error {
 		return fmt.Errorf("invalid observation history")
 	}
 	for _, r := range saved.Connections {
+		_, validResolver := config.ParseDNSServer(r.Resolver)
 		if !observationTarget(r.Host, "GET") || !observationIP(r.IP) || r.At.IsZero() || r.TCPMS == 0 ||
-			(r.Source != "google" && r.Source != "fallback" && r.Source != "system") {
+			(r.Source != "google" && r.Source != "specified" && r.Source != "fallback" && r.Source != "system") || !validResolver {
 			return fmt.Errorf("invalid connection sample")
 		}
 	}

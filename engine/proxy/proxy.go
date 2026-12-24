@@ -41,7 +41,8 @@ type upstreamClients struct {
 	asset *http.Client
 	proxy string
 	peers *directPeers
-	googleDNS *dnsCache
+	googleDNS *dnsCache // Legacy view of the Google cache.
+	resolver *directResolver
 }
 
 func (u *upstreamClients) closeIdle() {
@@ -289,22 +290,17 @@ func (s *ProxyServer) updateClients(c *config.Config) {
 	}
 
 	primaryDial := s.directDialContext
-	var googleDNS *dnsCache
-	if c.DirectMode && c.DirectGoogleDNS {
-		// Isolate cached answers and in-flight refreshes from the system resolver.
-		if oldPrimary != nil {
-			googleDNS = oldPrimary.googleDNS
-		}
-		if googleDNS == nil {
-			googleDNS = newDNSCacheWithSWR(defaultDNSCacheTTL, defaultDNSCacheHardTTL, defaultDNSCacheMaxEntries)
-		}
-		primaryDial = s.googleDirectDialer(googleDNS)
+	resolver := directResolverFor(c, oldPrimary)
+	if resolver != nil {
+		primaryDial = s.specifiedDialer(resolver)
 	}
 	newPrimary := buildUpstreamClientsWithDialer(c, primaryProxy, primaryDial)
-	newPrimary.googleDNS = googleDNS
+	newPrimary.resolver = resolver
+	if resolver != nil && resolver.server == "8.8.8.8" {
+		newPrimary.googleDNS = resolver.cache
+	}
 	if c.DirectMode {
-		// Keep observations across unrelated settings changes, never across a proxy session.
-		if oldPrimary != nil && oldPrimary.peers != nil && oldPrimary.googleDNS == googleDNS {
+		if oldPrimary != nil && oldPrimary.peers != nil && oldPrimary.resolver == resolver {
 			newPrimary.peers = oldPrimary.peers
 		} else {
 			newPrimary.peers = &directPeers{}
