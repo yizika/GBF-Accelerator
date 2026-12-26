@@ -17,6 +17,7 @@ import (
 
 const (
 	observationMinutes  = 7 * 24 * 60
+	observationWeek     = observationMinutes * time.Minute
 	observationLimit    = 300000
 	observationBinLimit = 65536
 	observationFile     = "direct-observations.json"
@@ -47,6 +48,9 @@ type observationFileData struct {
 	Trimmed     int64              `json:"trimmed,omitempty"`
 	Bins        []observationBin   `json:"bins"`
 	Connections []connectionSample `json:"connections,omitempty"`
+	Pool        []poolUse          `json:"pool,omitempty"`
+	Sessions    []sessionCount     `json:"tls_cache,omitempty"`
+	Closed      []closedTCP        `json:"closed,omitempty"`
 }
 
 type directObservations struct {
@@ -54,7 +58,12 @@ type directObservations struct {
 	saveFailed  atomic.Bool
 	mu          sync.Mutex
 	bins        []observationBin
-	connections []connectionSample
+	connections []connectionSample // Recent window used by the dashboard.
+	week        []connectionSample
+	pool        []poolUse
+	sessions    []sessionCount
+	closed      []closedTCP
+	tracking    poolTracking
 	total       int
 	trimmed     int64
 	dirty       bool
@@ -102,18 +111,18 @@ func (o *directObservations) load(now time.Time) error {
 		return err
 	}
 	defer f.Close()
-	const maxFile = 20 << 20
+	const maxFile = 64 << 20
 	data, err := io.ReadAll(io.LimitReader(f, maxFile+1))
 	if err != nil {
 		return err
 	}
 	var saved observationFileData
-	if len(data) > maxFile || json.Unmarshal(data, &saved) != nil || saved.Version != 1 || len(saved.Bins) > observationBinLimit || len(saved.Connections) > maxConnectionSamples {
+	if len(data) > maxFile || json.Unmarshal(data, &saved) != nil || saved.Version != 1 || len(saved.Bins) > observationBinLimit || len(saved.Connections) > maxConnectionSamples || len(saved.Pool) > maxPoolUses || len(saved.Sessions) > maxSessionBins {
 		return fmt.Errorf("invalid observation history")
 	}
 	for _, r := range saved.Connections {
 		_, validResolver := config.ParseDNSServer(r.Resolver)
-		if !observationTarget(r.Host, "GET") || !observationIP(r.IP) || r.At.IsZero() || r.TCPMS == 0 ||
+		if !observationTarget(r.Host, "GET") || (r.Method != "" && !observationTarget(r.Host, r.Method)) || !validHandshake(r.Handshake) || !observationIP(r.IP) || r.At.IsZero() || r.TCPMS == 0 ||
 			(r.Source != "google" && r.Source != "specified" && r.Source != "fallback" && r.Source != "system") || !validResolver {
 			return fmt.Errorf("invalid connection sample")
 		}
@@ -132,10 +141,13 @@ func (o *directObservations) load(now time.Time) error {
 			return fmt.Errorf("too many observations")
 		}
 	}
+	if err := o.loadPool(saved); err != nil {
+		return err
+	}
 	o.paused.Store(saved.Paused)
 	o.trimmed = saved.Trimmed
 	o.bins, o.total = saved.Bins, count
-	o.connections = saved.Connections
+	o.week = saved.Connections
 	o.pruneConnectionsLocked(now)
 	o.pruneLocked(now.Unix() / 60)
 	return nil
@@ -202,12 +214,17 @@ func (o *directObservations) record(now time.Time, id observationID, reused, fai
 }
 
 func (o *directObservations) pruneConnectionsLocked(now time.Time) {
-	before := len(o.connections)
-	cutoff := now.Add(-probeRetention)
-	o.connections = slices.DeleteFunc(o.connections, func(s connectionSample) bool {
+	before := len(o.week)
+	cutoff := now.Add(-observationWeek)
+	o.week = slices.DeleteFunc(o.week, func(s connectionSample) bool {
 		return !s.At.After(cutoff) || s.At.After(now)
 	})
-	if len(o.connections) != before {
+	o.connections = o.week
+	for len(o.connections) > 0 && !o.connections[0].At.After(now.Add(-probeRetention)) {
+		o.connections = o.connections[1:]
+	}
+	o.prunePoolLocked(now)
+	if len(o.week) != before {
 		o.dirty = true
 	}
 }
@@ -225,7 +242,8 @@ func (o *directObservations) flush() {
 		o.mu.Unlock()
 		return
 	}
-	state := observationFileData{1, o.paused.Load(), o.trimmed, slices.Clone(o.bins), slices.Clone(o.connections)}
+	state := observationFileData{Version: 1, Paused: o.paused.Load(), Trimmed: o.trimmed, Bins: slices.Clone(o.bins),
+		Connections: slices.Clone(o.week), Pool: slices.Clone(o.pool), Sessions: slices.Clone(o.sessions), Closed: slices.Clone(o.closed)}
 	o.dirty = false
 	o.mu.Unlock()
 

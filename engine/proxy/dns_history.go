@@ -22,8 +22,9 @@ const (
 	probePeriod    = 5 * time.Minute
 	probeRetention = 48 * time.Hour
 	probeLimit     = int(probeRetention / probePeriod)
+	weekLimit      = int(observationWeek / probePeriod)
 	probeIPLimit   = 8
-	probeFileLimit = 2 << 20
+	probeFileLimit = 4 << 20
 )
 
 type DNSAnswers struct {
@@ -45,7 +46,8 @@ type DNSRound struct {
 
 type dnsHistory struct {
 	mu     sync.Mutex
-	rows   []DNSRound
+	rows   []DNSRound // Recent dashboard window, backed by week.
+	week   []DNSRound
 	path   string
 	failed bool
 }
@@ -100,7 +102,7 @@ func probeDNS(ctx context.Context, system, google dnsLookup) DNSRound {
 }
 
 func validDNSRows(rows []DNSRound) bool {
-	if len(rows) > probeLimit {
+	if len(rows) > weekLimit {
 		return false
 	}
 	for i, r := range rows {
@@ -130,28 +132,40 @@ func (h *dnsHistory) load() {
 		defer f.Close()
 		var raw []byte
 		raw, err = io.ReadAll(io.LimitReader(f, probeFileLimit+1))
-		if err == nil && len(raw) <= probeFileLimit && json.Unmarshal(raw, &h.rows) == nil && validDNSRows(h.rows) {
+		if err == nil && len(raw) <= probeFileLimit && json.Unmarshal(raw, &h.week) == nil && validDNSRows(h.week) {
+			if len(h.week) > 0 {
+				h.recent(h.week[len(h.week)-1].At)
+			}
 			return
 		}
 	}
 	// Preserve unreadable files, continue in memory and report the error.
 	h.rows = nil
+	h.week = nil
 	h.failed = true
 	h.path = ""
+}
+
+func (h *dnsHistory) recent(now time.Time) {
+	h.rows = h.week[max(0, len(h.week)-probeLimit):]
+	for len(h.rows) > 0 && !h.rows[0].At.After(now.Add(-probeRetention)) {
+		h.rows = h.rows[1:]
+	}
 }
 
 // Only the worker writes. Readers never wait for DNS or disk I/O.
 func (h *dnsHistory) update(now time.Time, row *DNSRound) time.Duration {
 	h.mu.Lock()
-	before := len(h.rows)
-	h.rows = slices.DeleteFunc(h.rows, func(r DNSRound) bool { return r.At.After(now) || !r.At.After(now.Add(-probeRetention)) })
+	before := len(h.week)
+	h.week = slices.DeleteFunc(h.week, func(r DNSRound) bool { return r.At.After(now) || !r.At.After(now.Add(-observationWeek)) })
 	if row != nil {
-		h.rows = append(h.rows, *row)
-		if len(h.rows) > probeLimit {
-			h.rows = h.rows[len(h.rows)-probeLimit:]
+		h.week = append(h.week, *row)
+		if len(h.week) > weekLimit {
+			h.week = h.week[len(h.week)-weekLimit:]
 		}
 	}
-	rows := h.rows
+	h.recent(now)
+	rows := h.week
 	save := h.path != "" && (row != nil || before != len(rows) || h.failed)
 	h.mu.Unlock()
 	if save {

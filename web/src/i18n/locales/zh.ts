@@ -318,7 +318,7 @@ export const zh = {
       "dnsOldRate": "旧版 Google 双栈超时 {timeout} / {total} 次",
       "dnsTimes": "建连耗时中位数　TCP {tcp} ms · TLS {tls} ms",
       "dnsProbe": "定时对照 DNS",
-      "dnsProbeTip": "每 5 分钟用系统和 Google IPv4（8.8.8.8）查询主站、素材域名。代理模式下也会查询，仅在本机保留 48 小时。",
+      "dnsProbeTip": "每 5 分钟用系统和 Google IPv4（8.8.8.8）查询主站、素材域名。代理模式下也会查询，仅在本机保留 7 天。",
       "dnsView": "查看 DNS 对照",
       "dnsRefresh": "刷新记录",
       "dnsReadError": "读取 DNS 记录失败",

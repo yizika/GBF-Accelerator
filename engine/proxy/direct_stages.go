@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const maxConnectionSamples = 4096
+const maxConnectionSamples = 16384
 
 // WaitMS includes resolver cache and singleflight wait, and any system
 // fallback. TCPMS covers the entire TCP race up to the winning connection.
@@ -25,13 +25,16 @@ type dialStage struct {
 }
 type connectionSample struct {
 	dialStage
-	At   time.Time  `json:"at"`
-	Host string     `json:"host"`
-	IP   netip.Addr `json:"ip"`
+	At        time.Time  `json:"at"`
+	Host      string     `json:"host"`
+	IP        netip.Addr `json:"ip"`
+	ConnID    uint64     `json:"conn_id,omitempty"`
+	Method    string     `json:"method,omitempty"`
+	Handshake string     `json:"handshake,omitempty"`
 }
 
 type pendingDial struct {
-	conn    *net.TCPConn
+	conn    net.Conn
 	stage   dialStage
 	matched bool
 }
@@ -50,7 +53,10 @@ func dialObserved(ctx context.Context, d *net.Dialer, network, port string, ips 
 		stage.TCPMS = elapsedMS(time.Since(tcpStart))
 		sample.mu.Lock()
 		if sample.calls == 0 {
-			sample.dial = &pendingDial{conn: tcp, stage: stage}
+			if sample.owner != nil {
+				conn = &observedTCP{TCPConn: tcp, opened: time.Now(), owner: sample.owner}
+			}
+			sample.dial = &pendingDial{conn: conn, stage: stage}
 		}
 		sample.mu.Unlock()
 	}
@@ -79,10 +85,11 @@ func (o *directObservations) recordConnection(row connectionSample) {
 	if o.paused.Load() {
 		return
 	}
-	if len(o.connections) >= maxConnectionSamples {
-		o.connections = o.connections[1:]
+	if len(o.week) >= maxConnectionSamples {
+		o.week = o.week[1:]
 	}
-	o.connections = append(o.connections, row)
+	o.week = append(o.week, row)
+	o.connections = o.week[len(o.week)-min(len(o.week), len(o.connections)+1):]
 	o.dirty = true
 }
 

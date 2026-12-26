@@ -1,6 +1,7 @@
 [CmdletBinding()]
-param([string]$GoExecutable = 'go', [switch]$DirectTrial)
+param([string]$GoExecutable = 'go', [switch]$DirectTrial, [switch]$ObservationTrial)
 $ErrorActionPreference = 'Stop'
+if ($ObservationTrial -and -not $DirectTrial) { throw 'ObservationTrial requires DirectTrial' }
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'engine'
 $versionMatch = [regex]::Match([IO.File]::ReadAllText((Join-Path $engine 'config/config.go')), 'const AppVersion\s*=\s*"([^"]+)"')
@@ -59,6 +60,15 @@ $config = @{
     upstream_proxy='http://127.0.0.1:7897'; direct_mode=[bool]$DirectTrial; verify_upstream_tls=$true
     shimakaze_mode=$false; auto_system_proxy=$false; auto_start=$false
     auto_check_update=$false; clean_zombies=$false; cache_dir='cache/gbf/https'; enable_prefetch=$true
+}
+if ($ObservationTrial) {
+    # Reproduce the local experiment, without importing any personal configuration.
+    $config += @{
+        direct_dns_server='8.8.8.8'; direct_dns_ipv4_only=$true; direct_google_dns=$true
+        dns_probe=$true; enable_api_telemetry=$true
+        api_max_connections=16; api_max_keepalive=4; api_keepalive_expiry=20
+        asset_max_connections=32; asset_max_keepalive=16; asset_keepalive_expiry=60
+    }
 }
 [IO.File]::WriteAllText((Join-Path $package 'config.json'), ($config | ConvertTo-Json), $utf8)
 [IO.File]::WriteAllLines((Join-Path $package 'Start-Trial.cmd'), @('@echo off','cd /d "%~dp0"','start "" "%~dp0GBF_Accelerator.exe" -base-dir "%~dp0."'), [Text.Encoding]::ASCII)

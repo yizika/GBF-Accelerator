@@ -320,7 +320,7 @@ export const ja: TranslationSchema = {
       "dnsOldRate": "旧版 Google デュアルスタックのタイムアウト {timeout} / {total} 件",
       "dnsTimes": "中央値 · TCP {tcp} ms · TLS {tls} ms",
       "dnsProbe": "DNS の定期比較",
-      "dnsProbeTip": "5 分ごとに GBF の 2 ドメインをシステム DNS と Google IPv4（8.8.8.8）に問い合わせます。プロキシ使用中も動作し、端末内で 48 時間保存します。",
+      "dnsProbeTip": "5 分ごとに GBF の 2 ドメインをシステム DNS と Google IPv4（8.8.8.8）に問い合わせます。プロキシ使用中も動作し、端末内で 7 日間保存します。",
       "dnsView": "DNS の履歴を表示",
       "dnsRefresh": "履歴を更新",
       "dnsReadError": "履歴を読み込めません",

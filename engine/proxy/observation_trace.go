@@ -44,6 +44,10 @@ type requestSample struct {
 	peer         DirectPeer
 	reused       bool
 	dial         *pendingDial
+	owner        *directObservations
+	getConn      time.Time
+	use          poolUse
+	saved        bool
 }
 
 func (s *ProxyServer) observeDirect(req *http.Request, client *http.Client) (*http.Request, *requestSample) {
@@ -58,7 +62,9 @@ func (s *ProxyServer) observeDirect(req *http.Request, client *http.Client) (*ht
 	if !observationTarget(host, req.Method) {
 		return req, nil
 	}
-	sample := &requestSample{peers: peers, started: time.Now(), host: host, method: req.Method}
+	sample := &requestSample{peers: peers, started: time.Now(), host: host, method: req.Method, owner: s.observations}
+	sample.getConn = sample.started
+	sample.owner.tracking.begin(sample)
 	return req.WithContext(context.WithValue(req.Context(), observationKey{}, sample)), sample
 }
 
@@ -67,6 +73,7 @@ func (p *directPeers) gotConn(req *http.Request, info httptrace.GotConnInfo) {
 	if sample, _ := req.Context().Value(observationKey{}).(*requestSample); sample != nil {
 		sample.mu.Lock()
 		sample.calls++
+		sample.acquired(info, peer)
 		if !info.Reused && sample.dial != nil {
 			sample.dial.match(info.Conn)
 		}
@@ -84,6 +91,9 @@ func (a *requestSample) finish(s *ProxyServer, resp *http.Response, err error) {
 		return
 	}
 	end := time.Now()
+	if a.owner != nil {
+		a.owner.tracking.done(a.host)
+	}
 	pair := s.primaryClient.Load()
 	// A replay guard error after GotConn still represents one real failure on
 	// that connection. The guard itself never establishes a second connection.
@@ -92,6 +102,7 @@ func (a *requestSample) finish(s *ProxyServer, resp *http.Response, err error) {
 	}
 	a.mu.Lock()
 	calls, peer, reused := a.calls, a.peer, a.reused
+	connID, handshake := a.use.ID, a.use.Handshake
 	var stage dialStage
 	if a.dial != nil && a.dial.matched {
 		stage = a.dial.stage
@@ -125,6 +136,8 @@ func (a *requestSample) finish(s *ProxyServer, resp *http.Response, err error) {
 	s.observations.record(end, observationID{a.host, ip, a.method}, reused, err != nil,
 		elapsedMS(peer.LastSeen.Sub(a.started)), elapsedMS(end.Sub(a.started)))
 	if calls == 1 && !reused && stage.Source != "" {
-		s.observations.recordConnection(connectionSample{stage, peer.LastSeen.UTC(), a.host, ip})
+		s.observations.recordConnection(connectionSample{dialStage: stage, At: peer.LastSeen.UTC(), Host: a.host,
+			IP: ip, ConnID: connID, Method: a.method, Handshake: handshake})
 	}
+	a.saveUse(resp, err)
 }

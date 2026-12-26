@@ -300,6 +300,7 @@ func (s *ProxyServer) updateClients(c *config.Config) {
 		newPrimary.googleDNS = resolver.cache
 	}
 	if c.DirectMode {
+		s.countDirectSessions(newPrimary)
 		if oldPrimary != nil && oldPrimary.peers != nil && oldPrimary.resolver == resolver {
 			newPrimary.peers = oldPrimary.peers
 		} else {
@@ -719,6 +720,7 @@ func (s *ProxyServer) traceAsset(req *http.Request, peers *directPeers, telemetr
 			}
 		},
 	}
+	tracePool(req, trace)
 	if telemetry {
 		s.attachUpstreamStageTrace(trace, req.Context())
 	}
@@ -822,6 +824,7 @@ func (s *ProxyServer) prepareAPIRequestTrace(req *http.Request, client *http.Cli
 			}
 		},
 	}
+	tracePool(req, trace)
 	if telEnabled {
 		s.attachUpstreamStageTrace(trace, req.Context())
 	}

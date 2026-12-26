@@ -320,7 +320,7 @@ export const en: TranslationSchema = {
       "dnsOldRate": "Previous Google dual-stack timeouts {timeout} / {total}",
       "dnsTimes": "Median time · TCP {tcp} ms · TLS {tls} ms",
       "dnsProbe": "Compare DNS every 5 minutes",
-      "dnsProbeTip": "Queries system DNS and Google IPv4 (8.8.8.8) for both GBF hosts, even in proxy mode. Keeps results locally for 48 hours.",
+      "dnsProbeTip": "Queries system DNS and Google IPv4 (8.8.8.8) for both GBF hosts, even in proxy mode. Keeps results locally for 7 days.",
       "dnsView": "View DNS history",
       "dnsRefresh": "Refresh history",
       "dnsReadError": "Could not read DNS history",
