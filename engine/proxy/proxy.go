@@ -2545,6 +2545,7 @@ func (s *ProxyServer) handleStaticAssetLower(w io.Writer, req *http.Request, tar
 	isHead := (req.Method == http.MethodHead)
 	isCond := isConditionalRequest(req)
 	ns, _ := NormalizeAssetNamespace(targetHost)
+	s.cacheMgr.RecordAssetUse(ns, req.URL.Path)
 	if s.prefetch != nil {
 		if isGBFAkamaiHost(targetHost) {
 			s.prefetch.RecordActiveGBFHost(targetHost)

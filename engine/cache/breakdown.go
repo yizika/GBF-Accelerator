@@ -1592,6 +1592,12 @@ func (m *Manager) GetBreakdownSnapshot() (*BreakdownSnapshot, *BreakdownSnapshot
 // It strictly reads directory entries and file attributes without reading file bodies, parsing .ext files,
 // populating RAM/ResidentPool/DiskMeta, or issuing upstream requests.
 func (m *Manager) ScanBreakdownWithProgress(progressCb func(p ScanProgress), cancelCh <-chan struct{}) *BreakdownSnapshot {
+	return m.scanBreakdown(progressCb, cancelCh, nil)
+}
+
+// Background maintenance uses a private snapshot so it never replaces a
+// user's active scan or the preview they selected for manual cleanup.
+func (m *Manager) scanBreakdown(progressCb func(p ScanProgress), cancelCh <-chan struct{}, background *retentionTracker) *BreakdownSnapshot {
 	startTime := time.Now()
 	m.persistMu.RLock()
 	startGen := m.generation
@@ -1606,9 +1612,11 @@ func (m *Manager) ScanBreakdownWithProgress(progressCb func(p ScanProgress), can
 		Valid:       false,
 		StartedAtMS: startTime.UnixMilli(),
 	}
-	m.snapshotMu.Lock()
-	m.activeScanSnapshot = activeSnap
-	m.snapshotMu.Unlock()
+	if background == nil {
+		m.snapshotMu.Lock()
+		m.activeScanSnapshot = activeSnap
+		m.snapshotMu.Unlock()
+	}
 	m.persistMu.RUnlock()
 
 	defer func() {
@@ -1707,6 +1715,10 @@ func (m *Manager) ScanBreakdownWithProgress(progressCb func(p ScanProgress), can
 				cancelled = true
 				return filepath.SkipAll
 			default:
+			}
+			if background != nil && !background.waitIdle(cancelCh) {
+				cancelled = true
+				return filepath.SkipAll
 			}
 			curGen, curBase := m.currentGenAndBase()
 			if curGen != startGen || curBase != base {
@@ -2129,8 +2141,10 @@ func (m *Manager) ScanBreakdownWithProgress(progressCb func(p ScanProgress), can
 	}
 	m.snapshotMu.Lock()
 	if curGenFinal == startGen && curBaseFinal == base && rootStillValid {
-		stored := *completed
-		m.lastSnapshot = &stored
+		if background == nil {
+			stored := *completed
+			m.lastSnapshot = &stored
+		}
 	} else {
 		completed.Stale = true
 		completed.Valid = false
@@ -2470,6 +2484,10 @@ func (m *Manager) executeControlledDeletion(
 			break
 		}
 
+		if taskType == retentionTask && !m.retention.Load().waitIdle(cancelCh) {
+			res.Cancelled = true
+			break
+		}
 		m.deleteSingleVerifiedEntryWithDirInfos(absBase, realBase, rootInfo, snap.dirInfos, snap.Generation, snap.CacheBase, cand, &res, touchedDirs)
 
 		now := time.Now()
@@ -2740,7 +2758,8 @@ func (m *Manager) deleteSingleVerifiedEntryWithDirInfos(
 	}
 	preRemoveFi, preRemoveErr := cacheRoot.Lstat(rootRel)
 	if preRemoveErr != nil || !preRemoveFi.Mode().IsRegular() || !os.SameFile(lfi, preRemoveFi) ||
-		!isConfirmedCacheFileInRoot(cacheRoot, rootRel, preRemoveFi, rootHasMarker) {
+		!isConfirmedCacheFileInRoot(cacheRoot, rootRel, preRemoveFi, rootHasMarker) ||
+		(res.TaskType == retentionTask && !m.retention.Load().canRemove(cand, m.stopPersist)) {
 		res.SkippedChangedCount++
 		shard.mu.Unlock()
 		m.persistMu.RUnlock()

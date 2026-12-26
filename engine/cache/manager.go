@@ -85,6 +85,7 @@ type Manager struct {
 	generation         uint64
 	ramEnabled         atomic.Bool
 	autoRepair         atomic.Bool
+	retention          atomic.Pointer[retentionTracker]
 	beforeClearHook           func(relPath string)
 	beforeUnlinkHook          func(targetPath string)
 	metaIndexLoadMu           sync.Mutex
@@ -503,6 +504,9 @@ func NewManager(cacheBase string, ramMaxMB int) *Manager {
 func (m *Manager) Close() {
 	m.stopOnce.Do(func() {
 		close(m.stopPersist)
+		if tracker := m.retention.Load(); tracker != nil {
+			<-tracker.done
+		}
 		select {
 		case <-m.persistDone:
 		case <-time.After(3 * time.Second):
@@ -2023,6 +2027,7 @@ var fallbackTimestampRe = regexp.MustCompile(`^(assets(?:_(?:en|jp))?)/(\d+)/(.+
 func (m *Manager) GetFallback(urlPath string) (*CacheItem, string) {
 	// First check direct
 	if item, src := m.Get(urlPath); item != nil {
+		m.RecordAssetUse("gbf", urlPath)
 		return item, src
 	}
 
@@ -2060,6 +2065,7 @@ func (m *Manager) GetFallback(urlPath string) (*CacheItem, string) {
 			for _, v := range versions {
 				candUrl := fmt.Sprintf("/%s/%s/%s", prefix, v, subpath)
 				if item, _ := m.Get(candUrl); item != nil {
+					m.RecordAssetUse("gbf", candUrl)
 					return item, fmt.Sprintf("STALE-VERSION-%s", v)
 				}
 			}
@@ -2070,11 +2076,13 @@ func (m *Manager) GetFallback(urlPath string) (*CacheItem, string) {
 	if strings.HasPrefix(clean, "assets_en/") {
 		alt := "assets/" + strings.TrimPrefix(clean, "assets_en/")
 		if item, _ := m.Get(alt); item != nil {
+			m.RecordAssetUse("gbf", alt)
 			return item, "CROSS-LANG-JP"
 		}
 	} else if strings.HasPrefix(clean, "assets/") {
 		alt := "assets_en/" + strings.TrimPrefix(clean, "assets/")
 		if item, _ := m.Get(alt); item != nil {
+			m.RecordAssetUse("gbf", alt)
 			return item, "CROSS-LANG-EN"
 		}
 	}

@@ -291,6 +291,7 @@ func main() {
 	cacheMgr := cache.NewManager(curCfg.CacheDir, curCfg.RAMCacheMaxMB)
 	cacheMgr.SetRAMEnabled(curCfg.EnableRAMCache)
 	cacheMgr.SetAutoRepair(curCfg.EnableAutoRepair)
+	cacheMgr.StartRetention(actualCfgPath+".cache-usage", curCfg.EnableCacheRetention, curCfg.CacheSoftLimitGiB, stats)
 	cfgMgr.OnUpdate(func(c *config.Config) {
 		cacheMgr.SetRAMEnabled(c.EnableRAMCache)
 		cacheMgr.SetAutoRepair(c.EnableAutoRepair)

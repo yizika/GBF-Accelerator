@@ -41,6 +41,8 @@ type Config struct {
 	RAMCacheMaxMB                       int     `json:"ram_cache_max_mb"`
 	EnableBrowserCache                  bool    `json:"enable_browser_cache"`
 	EnableAutoRepair                    bool    `json:"enable_auto_repair"`
+	EnableCacheRetention                bool    `json:"enable_cache_retention,omitempty"`
+	CacheSoftLimitGiB                   int     `json:"cache_soft_limit_gib,omitempty"`
 	EnablePrefetch                      bool    `json:"enable_prefetch"`
 	EnableRAMWarmup                     bool    `json:"enable_ram_warmup"`
 	RAMWarmupMaxItems                   int     `json:"ram_warmup_max_items"`
@@ -320,6 +322,8 @@ func (m *Manager) Load(cfgPath string) error {
 	if _, ok := present["enable_auto_repair"]; ok {
 		m.cfg.EnableAutoRepair = loaded.EnableAutoRepair
 	}
+	m.cfg.EnableCacheRetention = loaded.EnableCacheRetention
+	m.cfg.CacheSoftLimitGiB = loaded.CacheSoftLimitGiB
 	if _, ok := present["enable_prefetch"]; ok {
 		m.cfg.EnablePrefetch = loaded.EnablePrefetch
 	}
