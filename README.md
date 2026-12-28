@@ -16,9 +16,12 @@
 通过本地 RAM / SSD 层次化缓存与 HTTP/2 多路复用连接，将游戏静态资源（立绘、音频、战斗动画、脚本）缓存至本地，减少跨海重复下载，降低静态素材加载延迟与上游带宽负载；同时为核心游戏动态 API（战斗、编队、抽卡、结算等）提供独立的 HTTP/1.1 长连接通道，实现业务语义零干预的端到端透明转发。
 
 > 📥 **下载开箱即用版**：前往 [GitHub Releases](https://github.com/Sagisawa/GBF-Accelerator/releases) 获取预构建便携包：
-> - **Windows**：下载 `GBF_Accelerator_v2.6.2_GUI.zip`，解压即用。
-> - **macOS**：下载 `GBF_Accelerator_v2.6.2_macOS_universal2.zip`（Universal 2 双架构二进制包，同时原生支持 Intel 与 Apple Silicon Macs），解压即用。
-> - **Android**：支持 **Root（LSPosed）与免 Root** 两种使用方式。
+> - **Windows**：下载 `GBF_Accelerator_v2.7.0_GUI.zip`，解压即用。
+> - **macOS**：下载 `GBF_Accelerator_v2.7.0_macOS_universal2.zip`（Universal 2 双架构二进制包，同时原生支持 Intel 与 Apple Silicon Macs），解压即用。
+> - **Android**：按设备条件三选一：
+>   - 有 Root：安装 `GBF_Accelerator_v2.7.0_Xposed_arm64.apk` 并在 LSPosed 中启用；
+>   - 无 Root、有电脑：使用桌面端内置的「Android 浏览器免 Root 全内置补丁」制作；
+>   - 无 Root、无电脑（实验版）：使用独立工具 [ACC Patch](https://github.com/Sagisawa/ACC-Patch/releases) 在手机本地修补（`arm64-v8a`，自动拉取主仓库 `*_Xposed_arm64.apk`）。
 > - 各版本详细更新日志与改动说明请参阅 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
@@ -29,7 +32,7 @@
 | :---: | :---: |
 | ![Web 控制台主面板](docs/images/zh/dashboard.png) | ![Android 浏览器免 Root 全内置补丁](docs/images/zh/android_patch.png) |
 
-| 实时网络与转发日志 | 移动端内嵌控制台 (SkyLeap / Via) |
+| 实时网络与转发日志 | 移动端内嵌控制台 (SkyLeap) |
 | :---: | :---: |
 | ![实时网络与转发日志](docs/images/zh/live_logs.png) | ![移动端内嵌控制台](docs/images/zh/mobile_dashboard.jpg) |
 
@@ -260,15 +263,15 @@ flowchart TD
 ### 📱 Android 移动端支持与修补体系
 - **免 Root PC 内嵌修补工具箱**：
   - Web 控制台内置【Android 浏览器修补】可视化工作台，整合 AAPT2、LSPatch 与 Go Core 移动端专用架构模块；
-  - 用户只需准备好官方原版 SkyLeap 安装包（或基于系统 WebView 的轻量浏览器如 Via），拖入页面即可一键检测依赖并嵌入加速核心；
+  - 用户只需准备好官方原版 SkyLeap 安装包（或其他基于系统 WebView 的应用），拖入页面即可一键检测依赖并嵌入加速核心；
   - 手机开启 USB 调试连接电脑后，更可在控制台点击【一键安装到手机】完成安装，手机端打开即用，无需后台常驻独立应用。
 - **已修补 APK 自动特征识别与原版还原**：
   - Patcher 自动嗅探安装包内部的 LSPatch 特征，精准提取 Package Name、应用版本号与嵌入核心状态，在控制台清晰呈现；
   - 支持将已被旧版核心修补过的安装包直接拖入重新修补与升级，流式提取并还原 Origin APK，原生支持 Split APK / APKS 分包结构恢复；
   - 严格限制单层解包（防范嵌套注入风险），内置 Zip Slip 路径穿越防御与 CRC-32 损坏完整性自愈，无需手动解包即可直接升级最新加速核心。
 - **已 Root / LSPosed 模块直接接入**：
-  - 提供预编译的 `GBF_Accelerator_v2.6.2_Xposed_arm64.apk` 独立模块；
-  - 安装后在 LSPosed 管理器中激活并勾选作用域（官方原版 SkyLeap 或 Via），重启浏览器即可免重打包原版应用直接生效。
+  - 提供预编译的 `GBF_Accelerator_v2.7.0_Xposed_arm64.apk` 独立模块；
+  - 安装后在 LSPosed 管理器中激活并勾选作用域（官方原版 SkyLeap），重启浏览器即可免重打包原版应用直接生效。
 - **移动端轻量功耗与沙盒隔离**：
   - 移动端核心默认关闭 RAM 缓存与 Prefetch，优先保证低功耗、低发热与蜂窝流量安全；
   - 运行时配置与缓存存放于应用私有沙盒目录，卸载后自动清理；
@@ -327,7 +330,7 @@ flowchart TD
 ### 方式一：使用预构建便携版（推荐）
 
 #### Windows 用户
-1. 前往 [Releases 页面](https://github.com/Sagisawa/GBF-Accelerator/releases) 下载最新便携包 `GBF_Accelerator_v2.6.2_GUI.zip`。
+1. 前往 [Releases 页面](https://github.com/Sagisawa/GBF-Accelerator/releases) 下载最新便携包 `GBF_Accelerator_v2.7.0_GUI.zip`。
 2. 解压到任意非中文路径（例如 `D:\GBF_Accelerator\`）。
 3. **准备上游网络**：确保你的代理软件（Clash Verge / Clash / v2rayN 等）已开启并正常联网（若网络环境良好也可在界面中勾选【直连模式】）。
 4. **启动程序**：双击运行 `GBF_Accelerator.exe`。
@@ -343,7 +346,7 @@ flowchart TD
    > 💡 **缓存命中技术说明**：首次游玩新副本时素材经网络首次下载并写入加速器本地磁盘缓存；**同一浏览器会话短时间内重复游玩时，现代浏览器自带的 Memory Cache（内存缓存）会直接在内部交付（开发者工具 Network 显示 from memory cache），根本不会向外部网络或本地代理发请求**。因此，只有游玩一段时间后（浏览器内部内存缓存置换淘汰）、重启浏览器、或第二天再次进入相同副本时，请求才会由加速器本地缓存（RAM 0ms / SSD 1~3ms）高速交付，控制台顶部的【本地缓存命中】数字会快速跳动增加。
 
 #### macOS 用户
-1. 前往 [Releases 页面](https://github.com/Sagisawa/GBF-Accelerator/releases) 下载 `GBF_Accelerator_v2.6.2_macOS_universal2.zip`（Universal 2 双架构独立 `.app` Bundle，同时原生支持 Intel 与 Apple Silicon Macs）。
+1. 前往 [Releases 页面](https://github.com/Sagisawa/GBF-Accelerator/releases) 下载 `GBF_Accelerator_v2.7.0_macOS_universal2.zip`（Universal 2 双架构独立 `.app` Bundle，同时原生支持 Intel 与 Apple Silicon Macs）。
 2. 解压并将 `GBF_Accelerator.app` 拖入系统的【应用程序】文件夹。
    > 💡 **Gatekeeper 提示**：首次打开若提示“无法验证开发者”或“已损坏”，请按住 Control 键并鼠标右键点击应用选择【打开】；或在终端执行 `xattr -cr /Applications/GBF_Accelerator.app` 解除系统隔离。
 3. 确保 Clash / Surge 等上游代理正常运行。
@@ -353,7 +356,7 @@ flowchart TD
 #### Android 用户
 
 ##### 方案 A：免 Root 用户（推荐，无需解锁手机）
-1. **准备宿主应用**：准备好官方原版 SkyLeap 安装包（或系统 WebView 浏览器 APK，如 Via；亦支持直接拖入已被旧版核心修补过的安装包）；
+1. **准备宿主应用**：准备好官方原版 SkyLeap 安装包（或其他系统 WebView 应用 APK；亦支持直接拖入已被旧版核心修补过的安装包）；
 2. **PC 控制台一键修补**：
    - 启动 PC 端 GBF Accelerator，打开 Web 控制台切换至【Android 浏览器修补】页面；
    - 将准备好的 APK 文件拖入修补区，工具箱自动完成 Java 环境与 Android 工具链检测；
@@ -365,14 +368,14 @@ flowchart TD
    - 手机端确保 Clash / v2rayNG 等 VPN 模式网络工具正常连接，直接打开修补版 SkyLeap 即可正常游玩，手机无需后台常驻加速器。
 
 ##### 方案 B：已 Root / LSPosed 用户
-1. 前往 [Releases 页面](https://github.com/Sagisawa/GBF-Accelerator/releases) 下载 `GBF_Accelerator_v2.6.2_Xposed_arm64.apk`；
-2. 在手机上安装并在 LSPosed 管理器中激活模块，勾选作用域（官方原版 SkyLeap 或 Via）；
+1. 前往 [Releases 页面](https://github.com/Sagisawa/GBF-Accelerator/releases) 下载 `GBF_Accelerator_v2.7.0_Xposed_arm64.apk`；
+2. 在手机上安装并在 LSPosed 管理器中激活模块，勾选作用域（官方原版 SkyLeap）；
 3. 彻底结束并重新打开 SkyLeap，即可直接生效，无需对官方原版 APK 进行任何修改或重打包。
 
 > ⚠️ **移动端关键使用说明**：
 > - **网络配合**：手机端内嵌核心默认以直连模式（`direct_mode=true`）运行，配合主流基于 TUN 网卡的网络工具（如 Clash、v2rayNG、Sing-box、网易UU加速器、奇游、岛风go 等）均可正常使用。
 > - **暂不支持安卓版 ACGPower (acgp)**：由于安卓端 ACGPower 并非标准 IP 隧道，而是通过 `tun2socks` 重定向到本地代理且每次启动随机分配动态端口，无法做透明直连转发。若在手机上使用 ACGPower，建议直接使用其官网提供的定制版 SkyLeap 客户端。
-> - **多浏览器切换（Android 进程冻结机制）**：Android 系统机制（cgroup v2 freezer）会在应用退入后台后冻结挂起其所有子进程（包括内嵌的 Go 核心）。若在同一设备上安装了多个适配浏览器（如 SkyLeap 与 Via），**在切换浏览器前，请务必在多任务界面中将前一个浏览器彻底上滑关闭退出**，避免后台被冻结的核心占用 8124 端口导致新浏览器请求未响应。
+> - **多浏览器切换（Android 进程冻结机制）**：Android 系统机制（cgroup v2 freezer）会在应用退入后台后冻结挂起其所有子进程（包括内嵌的 Go 核心）。若在同一设备上安装了多个适配应用（如多个修补后的系统 WebView 应用），**在切换前，请务必在多任务界面中将前一个应用彻底上滑关闭退出**，避免后台被冻结的核心占用 8124 端口导致新应用请求未响应。
 
 ---
 
@@ -614,7 +617,7 @@ go run . --headless
   2. **检查端口占用与残留进程**：若之前运行过其他修补版应用或独立模块，可能在后台被冻结并占用了 `8124` 端口。请在多任务卡片中上滑彻底关闭所有相关应用后重新打开；
   3. **检查后台运行权限**：部分定制系统（如 HyperOS、OriginOS、ColorOS）会对后台子进程进行激进查杀，请在系统设置中为 SkyLeap 开启“允许后台运行”与“自启动”权限。
 
-### Q9: Android 设备在 SkyLeap 与 Via（或其他修补应用）之间切换时卡死转圈？
+### Q9: Android 设备在多个修补应用之间切换时卡死转圈？
 - **原因**：Android 系统的后台管理机制（cgroup v2 freezer）会在应用退入后台后冻结挂起其所有子进程（包括内嵌的 Go 加速核心）。若前一个浏览器在后台被系统冻结，其占用的核心端口（`8124`）无法响应新浏览器的加速请求，导致新应用网络挂起。
 - **解决方式**：在从一个适配浏览器切换到另一个浏览器前，**务必在多任务卡片界面中将前一个浏览器彻底“上滑划掉”（完全关闭退出）**，然后再打开新的浏览器。
 
@@ -679,7 +682,7 @@ go vet ./...
   # 若修改了 web/ 前端代码，需同步重新编译 React SPA
   .\build.ps1 -RebuildWeb
   ```
-  打包完成后，可执行文件位于 `bin/GBF_Accelerator.exe`，发布包位于 `release/GBF_Accelerator_v2.6.2_GUI.zip`。
+  打包完成后，可执行文件位于 `bin/GBF_Accelerator.exe`，发布包位于 `release/GBF_Accelerator_v2.7.0_GUI.zip`。
 
 - **macOS / Linux**（编译 Universal 2 双架构二进制并打包）：
   ```bash
@@ -689,7 +692,7 @@ go vet ./...
   # 若修改了 web/ 前端代码，需同步重新编译 React SPA
   ./build.sh --rebuild-web --release
   ```
-  打包完成后，通用二进制位于 `bin/GBF_Accelerator_darwin_universal`，发布包位于 `release/GBF_Accelerator_v2.6.2_macOS_universal2.zip`，原生双兼容 Apple Silicon（M 系列）与 Intel 芯片。
+  打包完成后，通用二进制位于 `bin/GBF_Accelerator_darwin_universal`，发布包位于 `release/GBF_Accelerator_v2.7.0_macOS_universal2.zip`，原生双兼容 Apple Silicon（M 系列）与 Intel 芯片。
 
 > ⚠️ **发布构建说明**：macOS Universal 2 正式发布包（融合 arm64 与 amd64）必须在具备 `lipo` 工具的 macOS 主机环境下打包生成。在缺乏 `lipo` 的环境（如 Windows）运行 macOS 打包将严格报错并中断，防止输出非预期的单架构包。
 

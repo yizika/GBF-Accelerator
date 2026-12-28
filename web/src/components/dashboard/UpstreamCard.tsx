@@ -1,6 +1,7 @@
 import React from 'react'
 import { Globe, QrCode } from 'lucide-react'
-import { RuntimeStatus, UpstreamRuntimeStatus } from '../../types'
+import { fetchRequestPeers } from '../../api'
+import { RequestPeers, RuntimeStatus, UpstreamRuntimeStatus } from '../../types'
 import { useI18n } from '../../i18n'
 import { Card, CardHeader, InsetPanel, CompoundInputGroup } from '../common/Card'
 import { Badge } from '../common/Badge'
@@ -11,8 +12,41 @@ import { DirectPeers } from './DirectPeers'
 import { DNSPanel } from './DNSPanel'
 import type { DNSSettings } from './DirectDNSSettings'
 
+// Fetch recent request addresses only while the direct-mode card is visible.
+// The high-frequency runtime status and diagnostic export stay address-free.
+function RecentRequests({ status }: { status: RuntimeStatus }) {
+  const [peers, setPeers] = React.useState<RequestPeers | null>(null)
+  React.useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    let pending = false
+    const refresh = async () => {
+      if (document.hidden || pending) return
+      pending = true
+      try {
+        const recent = await fetchRequestPeers(signal)
+        if (!signal.aborted) setPeers(recent)
+      } catch {
+        if (!signal.aborted) setPeers(null)
+      } finally {
+        pending = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(refresh, 5000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [])
+  return peers && <DirectPeers peers={peers} observing={status.observation_enabled} storageError={status.observation_storage_error} />
+}
+
 export interface UpstreamCardProps {
   status: RuntimeStatus | null
+  isManaged?: boolean
   upstreamRuntime: UpstreamRuntimeStatus | null
   language: 'zh' | 'en' | 'ja'
   loadingAction: string | null
@@ -57,6 +91,7 @@ export interface UpstreamCardProps {
 
 export const UpstreamCard: React.FC<UpstreamCardProps> = ({
   status,
+  isManaged = false,
   upstreamRuntime,
   language,
   loadingAction,
@@ -399,8 +434,8 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
             onChange={onToggleDirect}
             disabled={Boolean(loadingAction)}
           >
-            {isDirect && status?.direct_mode && status.proxy_running && status.direct_peers && (
-              <DirectPeers peers={status.direct_peers} observing={status.observation_enabled} storageError={status.observation_storage_error} />
+            {isDirect && status?.direct_mode && status.proxy_running && (
+              <RecentRequests key={dnsServer + '/' + dnsIPv4Only} status={status} />
             )}
           </SettingToggleRow>
 
@@ -425,14 +460,14 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
 
         {/* Listen Port & Allow LAN */}
         <div className="space-y-2.5 pt-2 hairline-t">
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap" title={isManaged ? t('cards.network.portManagedTip') : undefined}>
             <label className="text-[13px] sm:text-sm text-label-secondary font-medium">
               {t('cards.network.portLabel')}
             </label>
             <CompoundInputGroup className="w-auto">
               <input
                 type="text"
-                disabled={Boolean(loadingAction)}
+                disabled={Boolean(loadingAction) || isManaged}
                 value={portInput}
                 onChange={(e) => setPortInput(e.target.value)}
                 className="w-16 px-2 py-0.5 text-xs sm:text-[13px] font-mono tnum text-center"
@@ -442,7 +477,7 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
                 variant="desktop"
                 size="xs"
                 onClick={onSavePort}
-                disabled={Boolean(loadingAction)}
+                disabled={Boolean(loadingAction) || isManaged}
                 aria-busy={isActionLoading('save-port')}
               >
                 {isActionLoading('save-port') ? t('common.saving') : t('cards.network.savePort')}
@@ -452,13 +487,18 @@ export const UpstreamCard: React.FC<UpstreamCardProps> = ({
                 variant="ghost"
                 size="xs"
                 onClick={onResetPort}
-                disabled={Boolean(loadingAction)}
+                disabled={Boolean(loadingAction) || isManaged}
                 aria-busy={isActionLoading('reset-port')}
               >
                 {isActionLoading('reset-port') ? t('common.loading') : t('cards.network.resetDefault')}
               </Button>
             </CompoundInputGroup>
           </div>
+          {isManaged && (
+            <div className="text-xs text-label-tertiary leading-relaxed">
+              {t('cards.network.portManagedTip')}
+            </div>
+          )}
 
           <div className="pt-0.5">
             <SettingToggleRow

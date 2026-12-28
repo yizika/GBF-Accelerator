@@ -124,6 +124,13 @@ type ControlServer struct {
 	checkComponentsFn   func(toolsDir, exeDir string) (bool, bool, []patcher.ComponentStatus, string)
 	runPatchFn          func(ctx context.Context, opts patcher.PatchOptions) (*patcher.BundleResult, error)
 
+	// Android ACC Patch install concurrency guard & mockable hooks
+	accPatchInstallClaim atomic.Bool
+	findAdbFn            func(toolsDir, exeDir string) (string, error)
+	fetchAccPatchFn      func(ctx context.Context, targetDir string) (string, patcher.AccPatchRelease, error)
+	uninstallDevicePkgFn func(ctx context.Context, adbPath, serial, pkg string) error
+	installDeviceApkFn   func(ctx context.Context, adbPath, serial string, isSplit bool, apkPaths []string) (string, error)
+
 	// Desktop shell hooks (mockable in tests so control plane tests never open Explorer
 	// windows or native folder pickers on the machine running them)
 	openFolderFn   func(string) error
@@ -135,6 +142,33 @@ type ControlServer struct {
 	// the config transaction lock and then running a second repair once the first finishes.
 	// Repair() keeps its own in-progress guard; this is only the fast path.
 	repairClaim atomic.Bool
+	// managed is true when launched with -managed by an embedding host browser.
+	managed atomic.Bool
+}
+
+// SetManaged marks whether this ControlServer runs as a browser-managed sidecar.
+func (c *ControlServer) SetManaged(managed bool) {
+	c.managed.Store(managed)
+	c.mu.RLock()
+	repairer := c.repairer
+	c.mu.RUnlock()
+	if repairer != nil {
+		repairer.SetManaged(managed)
+	}
+}
+
+// IsManaged reports whether this ControlServer runs as a browser-managed sidecar.
+func (c *ControlServer) IsManaged() bool {
+	return c.managed.Load()
+}
+
+func (c *ControlServer) sendManagedRestricted(w http.ResponseWriter, feature string) {
+	c.sendJSON(w, http.StatusForbidden, map[string]interface{}{
+		"ok":      false,
+		"code":    "MANAGED_MODE_RESTRICTED",
+		"error":   fmt.Sprintf("managed mode restricts %s", feature),
+		"message": "当前由宿主浏览器托管运行，该项已由宿主统一管理",
+	})
 }
 
 func NewControlServer(cfgMgr *config.Manager, certMgr *cert.Manager, cacheMgr *cache.Manager, proxySrv *proxy.ProxyServer, stats *telemetry.Stats) *ControlServer {
@@ -460,6 +494,18 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 			c.handleStatus(w, req)
 			return
 		}
+	case "/api/direct/peers":
+		if req.Method == http.MethodGet {
+			var recent map[string][]directPeerStatus
+			if c.proxySrv != nil && c.proxySrv.IsRunning() && c.cfgMgr.Get().DirectMode {
+				game, assets := c.proxySrv.RequestPeers()
+				recent = map[string][]directPeerStatus{
+					"game": directPeerList(game), "assets": directPeerList(assets),
+				}
+			}
+			c.sendJSON(w, http.StatusOK, recent)
+			return
+		}
 	case "/api/direct/observations":
 		c.handleDirectObservations(w, req)
 		return
@@ -609,6 +655,10 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 		}
 	case "/api/update/download", "/api/updater/download":
 		if req.Method == http.MethodPost {
+			if c.IsManaged() {
+				c.sendManagedRestricted(w, "self-update")
+				return
+			}
 			c.handleUpdateDownload(w, req)
 			return
 		}
@@ -624,6 +674,10 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 		}
 	case "/api/update/apply", "/api/updater/apply":
 		if req.Method == http.MethodPost {
+			if c.IsManaged() {
+				c.sendManagedRestricted(w, "self-update")
+				return
+			}
 			c.handleUpdateApply(w, req)
 			return
 		}
@@ -669,16 +723,28 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 		}
 	case "/api/startup/set":
 		if req.Method == http.MethodPost {
+			if c.IsManaged() {
+				c.sendManagedRestricted(w, "auto-start")
+				return
+			}
 			c.handleStartupSet(w, req)
 			return
 		}
 	case "/api/sysproxy/enable":
 		if req.Method == http.MethodPost {
+			if c.IsManaged() {
+				c.sendManagedRestricted(w, "system proxy")
+				return
+			}
 			c.handleSysProxyEnable(w, req)
 			return
 		}
 	case "/api/sysproxy/disable":
 		if req.Method == http.MethodPost {
+			if c.IsManaged() {
+				c.sendManagedRestricted(w, "system proxy")
+				return
+			}
 			c.handleSysProxyDisable(w, req)
 			return
 		}
@@ -802,6 +868,11 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 			c.handleAndroidAdbInstallHostApp(w, req)
 			return
 		}
+	case "/api/android/adb/install-acc-patch":
+		if req.Method == http.MethodPost {
+			c.handleAndroidAdbInstallAccPatch(w, req)
+			return
+		}
 	case "/api/android/adb/download-tools":
 		if req.Method == http.MethodPost {
 			c.handleAndroidAdbDownloadTools(w, req)
@@ -836,6 +907,10 @@ func (c *ControlServer) handleRoute(w http.ResponseWriter, req *http.Request) {
 		}
 	case "/api/proxy/stop":
 		if req.Method == http.MethodPost {
+			if c.IsManaged() {
+				c.sendManagedRestricted(w, "proxy stop")
+				return
+			}
 			if c.proxySrv != nil {
 				c.proxySrv.Stop()
 			}
@@ -942,18 +1017,11 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		sysproxyConflict = sysproxy.CheckProxyConflict(cfg.ListenPort)
 	}
 
-	var directPeers map[string][]directPeerStatus
-	if cfg.DirectMode && proxyRunning {
-		game, assets := c.proxySrv.DirectPeers()
-		directPeers = map[string][]directPeerStatus{
-			"game": directPeerList(game), "assets": directPeerList(assets),
-		}
-	}
-
 	return map[string]interface{}{
 		"pid":                            os.Getpid(),
 		"version":                        config.AppVersion,
 		"engine":                         "go",
+		"managed":                        c.IsManaged(),
 		"platform":                       runtime.GOOS,
 		"arch":                           runtime.GOARCH,
 		"language":                       cfg.Language,
@@ -969,7 +1037,6 @@ func (c *ControlServer) getRuntimeStatus() map[string]interface{} {
 		"direct_dns_ipv4_only":           cfg.DirectDNSIPv4Only,
 		"direct_google_dns":              cfg.DirectGoogleDNS,
 		"dns_probe":                      cfg.DNSProbe,
-		"direct_peers":                   directPeers,
 		"observation_enabled":            c.proxySrv != nil && c.proxySrv.ObservationEnabled(),
 		"observation_storage_error":      c.proxySrv != nil && c.proxySrv.ObservationStorageError(),
 		"allow_lan":                      cfg.AllowLAN,
@@ -1012,6 +1079,7 @@ func (c *ControlServer) handleHealth(w http.ResponseWriter, req *http.Request) {
 		c.stats,
 		c.ListenerAddr,
 	)
+	checker.SetManaged(c.IsManaged())
 	res := checker.Check(req.Context())
 	c.sendJSON(w, http.StatusOK, res)
 }
@@ -1049,11 +1117,16 @@ func (c *ControlServer) handleHealthRepair(w http.ResponseWriter, req *http.Requ
 	defer c.applyMu.Unlock()
 
 	c.mu.Lock()
+	managed := c.IsManaged()
 	repairer := c.repairer
 	if repairer == nil {
 		checker := health.NewChecker(c.cfgMgr, c.certMgr, c.cacheMgr, c.proxySrv, c.stats, c.ListenerAddr)
+		checker.SetManaged(managed)
 		repairer = health.NewRepairer(c.cfgMgr, c.certMgr, c.cacheMgr, c.proxySrv, c.stats, checker, c.ReloadListener)
+		repairer.SetManaged(managed)
 		c.repairer = repairer
+	} else {
+		repairer.SetManaged(managed)
 	}
 	c.mu.Unlock()
 
@@ -1121,6 +1194,10 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 	}
 	if val, ok := patch["control_port"].(float64); ok && val > 0 && val < 65536 {
 		candidate.ControlPort = int(val)
+	}
+	if c.IsManaged() && (candidate.ListenPort != oldCandidate.ListenPort || candidate.ControlPort != oldCandidate.ControlPort) {
+		c.sendManagedRestricted(w, "port change")
+		return
 	}
 	if candidate.ListenPort == candidate.ControlPort {
 		c.sendJSON(w, http.StatusBadRequest, map[string]string{"error": "listen_port and control_port must differ"})
@@ -1295,6 +1372,29 @@ func (c *ControlServer) handleApplyConfig(w http.ResponseWriter, req *http.Reque
 	}
 	if val, ok := patch["theme"].(string); ok {
 		candidate.Theme = config.NormalizeTheme(val)
+	}
+
+	if c.IsManaged() {
+		if val, ok := patch["auto_system_proxy"].(bool); ok && val {
+			c.sendManagedRestricted(w, "auto_system_proxy")
+			return
+		}
+		if val, ok := patch["auto_pac"].(bool); ok && val {
+			c.sendManagedRestricted(w, "auto_system_proxy")
+			return
+		}
+		if val, ok := patch["auto_start"].(bool); ok && val {
+			c.sendManagedRestricted(w, "auto_start")
+			return
+		}
+		if val, ok := patch["clean_zombies"].(bool); ok && val {
+			c.sendManagedRestricted(w, "clean_zombies")
+			return
+		}
+		if val, ok := patch["auto_check_update"].(bool); ok && val {
+			c.sendManagedRestricted(w, "auto_check_update")
+			return
+		}
 	}
 
 	if candidate.CacheDir != oldCandidate.CacheDir {
@@ -2510,16 +2610,16 @@ func (c *ControlServer) handleCertStatus(w http.ResponseWriter, req *http.Reques
 	sha1 := ""
 	store := ""
 	if c.certMgr != nil {
-		installed = c.certMgr.IsInstalled()
+		installed, store = c.certMgr.GetInstallStatus()
 		sha256 = c.certMgr.GetFingerprintSHA256()
 		sha1 = c.certMgr.GetFingerprintSHA1()
-		store = c.certMgr.GetInstallStore()
 	}
 	legacy := cert.CheckLegacyLeakedCAInstalled()
 
 	c.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":                      true,
 		"installed":               installed,
+		"managed":                 c.IsManaged(),
 		"sha256":                  sha256,
 		"sha1":                    sha1,
 		"store":                   store,
@@ -2809,7 +2909,7 @@ func (c *ControlServer) getTelemetryDetail() map[string]interface{} {
 		enabled = c.cfgMgr.Get().EnableAPITelemetry
 	}
 
-	return map[string]interface{}{
+	detail := map[string]interface{}{
 		"enabled": enabled,
 		"paths": map[string]interface{}{
 			"api":              formatLatencyPercentiles(c.stats.APILatencySnapshot()),
@@ -2853,6 +2953,12 @@ func (c *ControlServer) getTelemetryDetail() map[string]interface{} {
 			"gc_pause_last_ms": lastPauseMS,
 		},
 	}
+	if c.proxySrv != nil && c.proxySrv.IsRunning() {
+		if game, assets := c.proxySrv.DirectPeers(); game != nil {
+			detail["direct_peers"] = map[string][]proxy.DirectPeer{"game": game, "assets": assets}
+		}
+	}
+	return detail
 }
 
 func (c *ControlServer) handleTelemetryDetail(w http.ResponseWriter, req *http.Request) {

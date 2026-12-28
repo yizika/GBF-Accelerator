@@ -18,6 +18,16 @@ import (
 	"time"
 )
 
+type installCacheKey struct {
+	sha1   string
+	caPath string
+}
+
+type installStatus struct {
+	installed bool
+	store     string
+}
+
 type Manager struct {
 	mu            sync.RWMutex
 	caCert        *x509.Certificate
@@ -27,6 +37,7 @@ type Manager struct {
 	certCache     map[string]*tls.Certificate
 	baseTLSConfig *tls.Config
 	certsDir      string
+	installCache  ttlProbeCache[installCacheKey, installStatus]
 }
 
 
@@ -37,12 +48,12 @@ func NewManager(certsDir string) (*Manager, error) {
 	if err := os.MkdirAll(certsDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create certs dir: %w", err)
 	}
-
-	caCertPath := filepath.Join(certsDir, "ca.crt")
-	caKeyPath := filepath.Join(certsDir, "ca.key")
 	if err := protectPrivateKeyDirectory(certsDir); err != nil {
 		return nil, err
 	}
+
+	caCertPath := filepath.Join(certsDir, "ca.crt")
+	caKeyPath := filepath.Join(certsDir, "ca.key")
 
 	var caCert *x509.Certificate
 	var caKey *rsa.PrivateKey
@@ -118,9 +129,6 @@ func parseCA(certPEM, keyPEM []byte) (*x509.Certificate, *rsa.PrivateKey, error)
 }
 
 func generateCA(certPath, keyPath string) (*x509.Certificate, *rsa.PrivateKey, []byte, error) {
-	if err := protectPrivateKeyDirectory(filepath.Dir(keyPath)); err != nil {
-		return nil, nil, nil, err
-	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, nil, nil, err
@@ -159,6 +167,9 @@ func generateCA(certPath, keyPath string) (*x509.Certificate, *rsa.PrivateKey, [
 	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to write CA private key to %s: %w", keyPath, err)
 	}
+	if err := protectPrivateKeyFile(keyPath); err != nil {
+		return nil, nil, nil, err
+	}
 
 	parsedCert, err := x509.ParseCertificate(certDER)
 	if err != nil {
@@ -191,6 +202,9 @@ func (m *Manager) RegenerateCA() error {
 	if err := os.MkdirAll(certsDir, 0755); err != nil {
 		return fmt.Errorf("failed to create certs dir: %w", err)
 	}
+	if err := protectPrivateKeyDirectory(certsDir); err != nil {
+		return err
+	}
 
 	caCertPath := filepath.Join(certsDir, "ca.crt")
 	caKeyPath := filepath.Join(certsDir, "ca.key")
@@ -205,6 +219,7 @@ func (m *Manager) RegenerateCA() error {
 	m.caPEM = caPEM
 	m.certCache = make(map[string]*tls.Certificate)
 	m.initBaseTLSConfigLocked()
+	m.InvalidateInstallCache()
 	return nil
 }
 

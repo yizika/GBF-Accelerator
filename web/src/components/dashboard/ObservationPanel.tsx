@@ -3,13 +3,13 @@ import { createPortal } from 'react-dom'
 import { ChartNoAxesColumn, ChevronRight, Download, Radio } from 'lucide-react'
 import { directObservations, observationUrl } from '../../api'
 import { useI18n } from '../../i18n'
-import type { DirectPeer, ObservationReport, ObservationRow, ObservationWindow, RuntimeStatus } from '../../types'
+import type { DirectPeer, ObservationReport, ObservationRow, ObservationWindow, RequestPeers } from '../../types'
 import { Badge } from '../common/Badge'
 import { InfoTip } from '../common/InfoTip'
 import { Modal } from '../common/Modal'
 import { ToggleSwitch } from '../common/ToggleSwitch'
 
-type Peers = NonNullable<RuntimeStatus['direct_peers']>
+type Peers = RequestPeers
 type PanelProps = { peers: Peers; enabled: boolean; storageError?: boolean }
 
 const windows = [['10m', 'short'], ['48h', 'medium'], ['7d', 'long']] as const

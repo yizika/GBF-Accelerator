@@ -97,7 +97,7 @@ func TestDirectObservationAndStageTelemetryIsolation(t *testing.T) {
 					t.Fatalf("%s count %d, want %d", stage, got, tt.wantStages)
 				}
 			}
-			g, a := s.DirectPeers()
+			g, a := s.RequestPeers()
 			if len(g)+len(a) != 1 {
 				t.Fatal("recent direct address not retained")
 			}

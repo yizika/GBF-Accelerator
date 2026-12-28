@@ -1,10 +1,15 @@
-Windows 本地定制版（基于 2.6.2，直连观测分支 codex/gbf-connection-observation）
+Windows 本地定制版（基于 2.7.0，直连观测分支 codex/update-v2.7.0-tcp45）
+
+TCP 连接池实验
+仅将 api_keepalive_expiry 从 20 秒调至 45 秒。API 最大连接数仍为 16，最大空闲连接数仍为 4。
+素材和 TLS 参数保持不变。已有安装使用原配置，需要单独修改该字段并重启，直接更换 EXE 不会覆盖它。
+诊断面板记录 TCP 新建连接，直连地区面板显示实际请求使用的连接（含复用），两者时间可能不同。
 
 修改内容
 1. 指定 --upstream-proxy 不再隐式关闭上游 TLS 校验。
 2. Windows 启动及生成证书前收紧证书目录与已有私钥访问权限；保留原有证书。
    允许当前用户、SYSTEM 和管理员访问。权限操作失败时停止初始化。
-   Windows PowerShell 调用有 15 秒超时。其他平台保持原有行为。
+   使用上游原生 Windows ACL 检查，不支持 ACL 的卷跳过。
 3. Import-ACGPCache.ps1 将旧缓存中的图片、音视频、字体等复制到新目录。
    不复制 JS、CSS、WASM、SVG、HTML 和未知类型，也不修改旧缓存。
    原有 JSON 元数据中的验证标记会清除，供程序重新校验。

@@ -1,6 +1,6 @@
 import { ChevronDown, MapPin } from 'lucide-react'
 import { useI18n } from '../../i18n'
-import type { DirectPeer, RuntimeStatus } from '../../types'
+import type { DirectPeer, RequestPeers } from '../../types'
 import { Badge } from '../common/Badge'
 import { InsetPanel } from '../common/Card'
 import { InfoTip } from '../common/InfoTip'
@@ -49,7 +49,7 @@ function PeerRow({ peers, game }: { peers: DirectPeer[]; game: boolean }) {
             <div className="flex flex-wrap justify-between gap-x-2 text-[11px] text-label-tertiary">
               <span>{t('cards.upstream.peerLastSeen')}</span>
               <time className="tnum" dateTime={peer.last_seen}>
-                {new Date(peer.last_seen).toLocaleString(language, { hour12: false })}
+                {new Date(peer.last_seen).toLocaleString(language === 'zh' ? 'zh-CN' : language === 'ja' ? 'ja-JP' : 'en-US', { hour12: false })}
               </time>
             </div>
           </li>
@@ -60,7 +60,7 @@ function PeerRow({ peers, game }: { peers: DirectPeer[]; game: boolean }) {
 }
 
 export function DirectPeers({ peers, observing, storageError }: {
-  peers: NonNullable<RuntimeStatus['direct_peers']>
+  peers: RequestPeers
   observing?: boolean
   storageError?: boolean
 }) {

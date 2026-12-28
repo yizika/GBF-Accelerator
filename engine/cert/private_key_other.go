@@ -2,5 +2,7 @@
 
 package cert
 
-// Existing Unix private-key creation already uses mode 0600.
+// Existing Unix private-key creation already enforces mode 0600.
 func protectPrivateKeyDirectory(string) error { return nil }
+
+func protectPrivateKeyFile(string) error { return nil }

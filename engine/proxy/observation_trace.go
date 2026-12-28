@@ -69,7 +69,7 @@ func (s *ProxyServer) observeDirect(req *http.Request, client *http.Client) (*ht
 }
 
 func (p *directPeers) gotConn(req *http.Request, info httptrace.GotConnInfo) {
-	peer := p.record(info.Conn)
+	peer := p.recordRequest(info.Conn)
 	if sample, _ := req.Context().Value(observationKey{}).(*requestSample); sample != nil {
 		sample.mu.Lock()
 		sample.calls++

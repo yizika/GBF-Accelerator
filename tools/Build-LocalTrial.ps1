@@ -38,7 +38,11 @@ try {
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
     $ldflags = '-s -w -H=windowsgui'
-    if ($version -eq '2.6.2') {
+    if ($version -eq '2.7.0') {
+        # Match the signed Xposed APK in the official v2.7.0 release.
+        $ldflags += ' -X gbf-proxy/patcher.CanonicalModuleSHA256=b3a9df782f885cdd8d760650f57a14acf1246a27ba1732736157c5ef357eeb21'
+        $ldflags += ' -X gbf-proxy/patcher.CanonicalModuleSize=5412252 -X gbf-proxy/patcher.AssetsTag=v2.7.0'
+    } elseif ($version -eq '2.6.2') {
         # Match release.yml. Both official v2.6.2 release assets have this SHA-256 and size.
         $ldflags += ' -X gbf-proxy/patcher.CanonicalModuleSHA256=9cb757e5e70dce2b7d88a9affd55a44f4740e417fca77e1d2f76b1c10004eabd'
         $ldflags += ' -X gbf-proxy/patcher.CanonicalModuleSize=5369024 -X gbf-proxy/patcher.AssetsTag=v2.6.2'
@@ -66,7 +70,7 @@ if ($ObservationTrial) {
     $config += @{
         direct_dns_server='8.8.8.8'; direct_dns_ipv4_only=$true; direct_google_dns=$true
         dns_probe=$true; enable_api_telemetry=$true
-        api_max_connections=16; api_max_keepalive=4; api_keepalive_expiry=20
+        api_max_connections=16; api_max_keepalive=4; api_keepalive_expiry=45
         asset_max_connections=32; asset_max_keepalive=16; asset_keepalive_expiry=60
     }
 }

@@ -1,7 +1,8 @@
 package proxy
 
 import (
-	"crypto/tls"
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -12,16 +13,12 @@ import (
 	"gbf-proxy/telemetry"
 )
 
-type observedTestConn struct {
+type dialTestConn struct {
 	net.Conn
-	host, ip string
+	ip string
 }
 
-func (c observedTestConn) ConnectionState() tls.ConnectionState {
-	return tls.ConnectionState{ServerName: c.host}
-}
-
-func (c observedTestConn) RemoteAddr() net.Addr {
+func (c *dialTestConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.ParseIP(c.ip), Port: 443}
 }
 
@@ -42,44 +39,104 @@ func TestDirectPeersTrackConnectionsAndIsolateModes(t *testing.T) {
 		}
 	}
 	setDirect(true)
-	req, err := http.NewRequest(http.MethodGet, "https://game.granbluefantasy.jp/rest/test?secret=1", nil)
-	if err != nil {
-		t.Fatal(err)
+	var conn *dialTestConn
+	var dialErr error
+	var calls int
+	s.dialContextFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		calls++
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return conn, nil
 	}
-	api := s.getAPIClient()
-	traced, cancel := s.prepareAPIRequestTrace(req, api, nil)
-	defer cancel(nil)
-	apiTrace := httptrace.ContextClientTrace(traced.Context())
-	apiTrace.GetConn("game.granbluefantasy.jp:443")
-	apiTrace.GotConn(httptrace.GotConnInfo{Conn: observedTestConn{host: "GAME.granbluefantasy.jp", ip: "23.33.126.32"}, Reused: true})
-
-	peers := s.directPeersFor(s.getAssetClient())
-	assetTrace := httptrace.ContextClientTrace(s.traceAsset(req, peers, false).Context())
-	assetTrace.GotConn(httptrace.GotConnInfo{Conn: observedTestConn{host: defaultGBFHost, ip: "2001:db8::a"}})
-	for _, host := range []string{"unrelated.test", "ws.game.granbluefantasy.jp", "game.granbluefantasy.jp.example", "connect.mobage.jp"} {
-		peers.record(observedTestConn{host: host, ip: "192.0.2.1"})
+	api := s.getAPIClient().Transport.(*http.Transport)
+	asset := s.getAssetClient().Transport.(*http.Transport)
+	dial := func(tr *http.Transport, addr, ip string) {
+		t.Helper()
+		conn = &dialTestConn{ip: ip}
+		before := calls
+		got, err := tr.DialContext(context.Background(), "tcp", addr)
+		if err != nil || got != conn || calls != before+1 {
+			t.Fatalf("dial %s: %v, %v, calls=%d", addr, got, err, calls-before)
+		}
 	}
-	peers.record(observedTestConn{host: defaultGBFHost, ip: "127.0.0.1"})
-	peers.record(nil)
+	dial(api, "GAME.granbluefantasy.jp.:443", "192.0.2.32")
+	dial(asset, defaultGBFHost+":443", "2001:db8::a")
+	for _, addr := range []string{"unrelated.test:443", "ws.game.granbluefantasy.jp:443", "game.granbluefantasy.jp.example:443", "connect.mobage.jp:443", defaultGBFHost + ":80", "invalid"} {
+		dial(asset, addr, "192.0.2.1")
+	}
+	for _, ip := range []string{"127.0.0.1", "::1", "0.0.0.0", "192.168.1.1"} {
+		dial(asset, defaultGBFHost+":443", ip)
+	}
+	dialErr = errors.New("dial failed")
+	before := calls
+	if got, err := api.DialContext(context.Background(), "tcp", "game.granbluefantasy.jp:443"); err != dialErr || got != nil || calls != before+1 {
+		t.Fatal("dial error was not returned unchanged")
+	}
+	dialErr = nil
 	game, assets := s.DirectPeers()
-	if len(game) != 1 || game[0].Host != "game.granbluefantasy.jp" || game[0].IP.String() != "23.33.126.32" || game[0].LastSeen.IsZero() {
+	if len(game) != 1 || game[0].Host != "game.granbluefantasy.jp" || game[0].IP.String() != "192.0.2.32" || game[0].LastSeen.IsZero() {
 		t.Fatalf("unexpected main site peer: %+v", game)
 	}
 	if len(assets) != 1 || assets[0].Host != defaultGBFHost || assets[0].IP.String() != "2001:db8::a" {
 		t.Fatalf("unexpected CDN peer: %+v", assets)
 	}
-	if stats.ReusedConns.Load() != 1 || stats.NewConns.Load() != 0 {
-		t.Fatal("background observation changed foreground counters")
+	if stats.ReusedConns.Load() != 0 || stats.NewConns.Load() != 0 {
+		t.Fatal("dial observation changed foreground counters")
 	}
 	setDirect(false)
-	if s.directPeersFor(s.getAPIClient()) != nil || s.directPeersFor(s.getAssetClient()) != nil {
+	dial(s.getAPIClient().Transport.(*http.Transport), "game.granbluefantasy.jp:443", "192.0.2.3")
+	if game, assets := s.DirectPeers(); game != nil || assets != nil {
 		t.Fatal("proxied clients must not be recorded")
 	}
 	setDirect(true)
-	assetTrace.GotConn(httptrace.GotConnInfo{Conn: observedTestConn{host: defaultGBFHost, ip: "23.208.12.142"}})
+	dial(asset, defaultGBFHost+":443", "198.51.100.142")
 	game, assets = s.DirectPeers()
-	if len(game)+len(assets) != 0 || s.directPeersFor(api) != nil {
+	if game == nil || assets == nil || len(game)+len(assets) != 0 {
 		t.Fatal("a retired direct session leaked into a new session")
+	}
+}
+
+func TestDirectPeersWithoutTelemetry(t *testing.T) {
+	cfg := config.NewManager("")
+	cfg.Update(func(c *config.Config) {
+		c.DirectMode = true
+		c.EnableAPITelemetry = false
+	})
+	stats := telemetry.NewStats()
+	defer stats.Close()
+	s := NewProxyServer(cfg, nil, nil, stats)
+	defer s.Stop()
+	req, err := http.NewRequest(http.MethodGet, "https://game.granbluefantasy.jp/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.tracedRequest(req) != req {
+		t.Fatal("direct asset tracking must not add a per-request context")
+	}
+	conn := &dialTestConn{ip: "192.0.2.3"}
+	s.dialContextFn = func(context.Context, string, string) (net.Conn, error) { return conn, nil }
+	tr := s.getAPIClient().Transport.(*http.Transport)
+	if _, err := tr.DialContext(req.Context(), "tcp", "game.granbluefantasy.jp:443"); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := s.DirectPeers()
+	if len(first) != 1 {
+		t.Fatal("missing dial")
+	}
+	// API replay guards still use their original trace. Reuse must not refresh the dial time.
+	traced, cancel := s.prepareAPIRequestTrace(req, s.getAPIClient(), nil)
+	defer cancel(nil)
+	trace := httptrace.ContextClientTrace(traced.Context())
+	trace.GetConn("game.granbluefantasy.jp:443")
+	trace.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true})
+	cfg.Update(func(c *config.Config) { c.EnableAPITelemetry = true })
+	game, assets := s.DirectPeers()
+	if len(game) != 1 || game[0].IP.String() != "192.0.2.3" || len(assets) != 0 || game[0] != first[0] {
+		t.Fatalf("unexpected peer snapshot: %v %v", game, assets)
+	}
+	if trace.DNSStart != nil || stats.NewConns.Load() != 0 || stats.ReusedConns.Load() != 0 {
+		t.Fatal("peer tracking enabled telemetry")
 	}
 }
 
@@ -91,7 +148,7 @@ func TestDirectPeersConcurrentHistory(t *testing.T) {
 	for _, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"} {
 		wg.Go(func() {
 			for range 50 {
-				p.record(observedTestConn{host: defaultGBFHost, ip: ip})
+				p.record(defaultGBFHost+":443", &net.TCPAddr{IP: net.ParseIP(ip), Port: 443})
 				_, snapshot := s.DirectPeers()
 				snapshot[0].Host = "mutated"
 			}
@@ -99,7 +156,7 @@ func TestDirectPeersConcurrentHistory(t *testing.T) {
 	}
 	wg.Wait()
 	for _, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "::ffff:192.0.2.2"} {
-		p.record(observedTestConn{host: defaultGBFHost, ip: ip})
+		p.record(defaultGBFHost+":443", &net.TCPAddr{IP: net.ParseIP(ip), Port: 443})
 	}
 	game, assets := s.DirectPeers()
 	if len(game) != 0 || len(assets) != 4 {

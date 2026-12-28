@@ -15,9 +15,12 @@ High-performance local static asset caching and transparent proxy tool for Granb
 GBF-Accelerator caches static game assets (character portraits, audio, battle animations, scripts) to local RAM and SSD using hierarchical caching and HTTP/2 multiplexing. This minimizes redundant overseas downloads, substantially reduces asset loading latency, and mitigates upstream CDN load. Simultaneously, it provides a dedicated HTTP/1.1 Keep-Alive connection pool for core dynamic game APIs (battles, party formation, gacha, quests, settlements), delivering end-to-end transparent forwarding with zero business semantic modification.
 
 > 📥 **Download Ready-to-Use Releases**: Visit [GitHub Releases](https://github.com/Sagisawa/GBF-Accelerator/releases) for pre-built portable archives:
-> - **Windows**: Download `GBF_Accelerator_v2.6.2_GUI.zip`, extract and run.
-> - **macOS**: Download `GBF_Accelerator_v2.6.2_macOS_universal2.zip` (Universal 2 fat binary supporting Intel and Apple Silicon Macs natively), extract and run.
-> - **Android**: Supports both **Root (LSPosed module)** and **No-Root (built-in patcher)** modes.
+> - **Windows**: Download `GBF_Accelerator_v2.7.0_GUI.zip`, extract and run.
+> - **macOS**: Download `GBF_Accelerator_v2.7.0_macOS_universal2.zip` (Universal 2 fat binary supporting Intel and Apple Silicon Macs natively), extract and run.
+> - **Android**: Choose one based on your setup:
+>   - Rooted: install `GBF_Accelerator_v2.7.0_Xposed_arm64.apk` and enable it in LSPosed;
+>   - No-Root with PC: use the desktop app's built-in Android browser patcher;
+>   - No-Root, no PC (experimental): use the standalone [ACC Patch](https://github.com/Sagisawa/ACC-Patch/releases) on-device patcher (`arm64-v8a`, fetches `*_Xposed_arm64.apk` from this repo).
 > - Detailed release notes and changelogs can be found in [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -28,7 +31,7 @@ GBF-Accelerator caches static game assets (character portraits, audio, battle an
 | :---: | :---: |
 | ![Web Console Dashboard](docs/images/en/dashboard.png) | ![Android No-Root Browser Patcher Workbench](docs/images/en/android_patch.png) |
 
-| Real-Time Live Logs & Telemetry | Mobile Embedded Console (SkyLeap / Via) |
+| Real-Time Live Logs & Telemetry | Mobile Embedded Console (SkyLeap) |
 | :---: | :---: |
 | ![Real-Time Live Logs & Telemetry](docs/images/en/live_logs.png) | ![Mobile Embedded Console](docs/images/en/mobile_dashboard.jpg) |
 
@@ -197,7 +200,7 @@ Dynamic configuration reloading (`POST /api/config/apply`) follows a 4-phase str
 - **Automatic Patched APK Detection & Clean Upgrade**:
   - Automatically identifies existing LSPatch metadata, package names, and versions. Supports dropping in previously patched APKs to update the accelerator core seamlessly without manual decompilation.
 - **Root / LSPosed Module**:
-  - Provides a pre-compiled `GBF_Accelerator_v2.6.2_Xposed_arm64.apk` for rooted devices. Activate in LSPosed and select SkyLeap as scope for instant native acceleration.
+  - Provides a pre-compiled `GBF_Accelerator_v2.7.0_Xposed_arm64.apk` for rooted devices. Activate in LSPosed and select SkyLeap as scope for instant native acceleration.
 - **Mobile Sandbox & Battery Friendliness**:
   - RAM caching and background prefetching are disabled by default on mobile to minimize power and cellular data consumption.
   - *Android Process Freezer Note*: Android's cgroup v2 freezer suspends background processes. When switching between multiple patched browsers on the same phone, swipe away the previous browser from the recent apps switcher to release port 8124.
@@ -235,7 +238,7 @@ Dynamic configuration reloading (`POST /api/config/apply`) follows a 4-phase str
 ### Option 1: Pre-Built Portable Release (Recommended)
 
 #### Windows
-1. Download `GBF_Accelerator_v2.6.2_GUI.zip` from [Releases](https://github.com/Sagisawa/GBF-Accelerator/releases).
+1. Download `GBF_Accelerator_v2.7.0_GUI.zip` from [Releases](https://github.com/Sagisawa/GBF-Accelerator/releases).
 2. Extract to any directory without Chinese or special characters (e.g., `D:\GBF_Accelerator\`).
 3. **Ensure Upstream Proxy**: Make sure your proxy software (Clash, v2rayN, etc.) is running, or enable "Direct Mode" in settings if you have a direct connection to Japan.
 4. **Launch**: Double-click `GBF_Accelerator.exe`.
@@ -250,7 +253,7 @@ Dynamic configuration reloading (`POST /api/config/apply`) follows a 4-phase str
 7. **Start Game**: Open `https://game.granbluefantasy.jp` in your browser.
 
 #### macOS
-1. Download `GBF_Accelerator_v2.6.2_macOS_universal2.zip` from [Releases](https://github.com/Sagisawa/GBF-Accelerator/releases).
+1. Download `GBF_Accelerator_v2.7.0_macOS_universal2.zip` from [Releases](https://github.com/Sagisawa/GBF-Accelerator/releases).
 2. Extract and move `GBF_Accelerator.app` into your `/Applications` folder.
    > 💡 *Gatekeeper*: If prompted that the app is from an unidentified developer, right-click the app and choose **Open**, or run in Terminal: `xattr -cr /Applications/GBF_Accelerator.app`.
 3. Launch the app. It will run quietly in your top Menu Bar.
@@ -260,7 +263,7 @@ Dynamic configuration reloading (`POST /api/config/apply`) follows a 4-phase str
 #### Android
 
 ##### Method A: No-Root (Recommended)
-1. Prepare an official SkyLeap APK or a Chromium-based WebView browser APK (e.g. Via).
+1. Prepare an official SkyLeap APK or another system WebView app APK.
 2. Launch the desktop accelerator, navigate to the **Android Patch** tab in the Web Console.
 3. Drag and drop the APK into the patcher workbench. The tool will verify AAPT2 and dependencies.
 4. Click **Start Patching**.
@@ -268,7 +271,7 @@ Dynamic configuration reloading (`POST /api/config/apply`) follows a 4-phase str
 6. Ensure your phone has a VPN/proxy tool running (Clash, v2rayNG, etc.), then open SkyLeap to play.
 
 ##### Method B: Root / LSPosed
-1. Download `GBF_Accelerator_v2.6.2_Xposed_arm64.apk` from [Releases](https://github.com/Sagisawa/GBF-Accelerator/releases).
+1. Download `GBF_Accelerator_v2.7.0_Xposed_arm64.apk` from [Releases](https://github.com/Sagisawa/GBF-Accelerator/releases).
 2. Install the module, activate it in LSPosed Manager, and set SkyLeap as the scope.
 3. Restart SkyLeap.
 
@@ -402,7 +405,7 @@ go vet ./...
   ```powershell
   .\build.ps1 -RebuildWeb
   ```
-  The compiled standalone binary is placed in `bin/GBF_Accelerator.exe` and packaged into `release/GBF_Accelerator_v2.6.2_GUI.zip`.
+  The compiled standalone binary is placed in `bin/GBF_Accelerator.exe` and packaged into `release/GBF_Accelerator_v2.7.0_GUI.zip`.
 - **macOS Universal 2**:
   ```bash
   ./build.sh --rebuild-web --release

@@ -10,6 +10,25 @@ import (
 	"gbf-proxy/proxy"
 )
 
+func TestRequestPeersControlRoute(t *testing.T) {
+	c := &ControlServer{}
+	for _, tc := range []struct {
+		remote string
+		want   int
+	}{{"127.0.0.1:51200", 200}, {"192.168.1.5:51200", 403}} {
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125/api/direct/peers", nil)
+		r.RemoteAddr = tc.remote
+		w := httptest.NewRecorder()
+		c.handleRoute(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("unexpected status for %s: %d", tc.remote, w.Code)
+		}
+		if w.Code == 200 && (strings.TrimSpace(w.Body.String()) != "null" || !strings.Contains(w.Header().Get("Cache-Control"), "no-store")) {
+			t.Fatal("inactive proxy must not return addresses or allow caching")
+		}
+	}
+}
+
 func TestObservationControlRoute(t *testing.T) {
 	c := &ControlServer{proxySrv: &proxy.ProxyServer{}}
 	closeStore := c.proxySrv.StartDirectObservations(t.TempDir())

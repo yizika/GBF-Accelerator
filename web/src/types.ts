@@ -5,6 +5,8 @@ export interface DirectPeer {
   last_seen: string;
 }
 
+export type RequestPeers = { game: DirectPeer[]; assets: DirectPeer[] }
+
 export type ObservationWindow = '10m' | '48h' | '7d'
 
 export interface ObservationRow extends DirectPeer {
@@ -32,6 +34,7 @@ export interface ObservationReport {
 
 export interface RuntimeStatus {
   version: string;
+  managed?: boolean;
   language?: string;
   platform?: string;
   arch?: string;
@@ -47,7 +50,6 @@ export interface RuntimeStatus {
   direct_dns_ipv4_only?: boolean;
   direct_google_dns?: boolean;
   dns_probe?: boolean;
-  direct_peers?: { game: DirectPeer[]; assets: DirectPeer[] } | null;
   observation_enabled?: boolean;
   observation_storage_error?: boolean;
   allow_lan: boolean;
@@ -109,7 +111,14 @@ export interface LatencyHistogramSnapshot {
   buckets: Record<string, number>;
 }
 
+export interface DialPeer {
+  host: string;
+  ip: string;
+  last_seen: string;
+}
+
 export interface TelemetryDetail {
+  direct_peers?: { game: DialPeer[]; assets: DialPeer[] };
   enabled: boolean;
   paths: {
     api: LatencyPercentiles;
